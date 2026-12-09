@@ -1,0 +1,190 @@
+// Package scenario defines what a deployment plugs into the agent engine: the
+// per-session Profile (prompts, tools, rules, reminders, subagents), the service
+// tools it implements, the turn lifecycle it observes and the models it uses.
+//
+// The engine depends only on these types. Scenario content lives with whoever
+// owns it: the coding scenario in agent-core/profiles/coding, the office scenario
+// in vbot-controld. See docs/design/v0.3-engine.md.
+package scenario
+
+import (
+	"context"
+	"encoding/json"
+	"regexp"
+
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/session"
+)
+
+// SessionRef identifies the session a profile is resolved for.
+type SessionRef struct {
+	SessionID string
+	OrgID     string
+	UserID    string
+	// PrimaryRunnerID is the session's own (sandboxed) computer. It may be empty,
+	// e.g. for a desktop coding session that works only on the user's computer.
+	PrimaryRunnerID string
+	IsSidechain     bool
+}
+
+// ProfileResolver decides the scenario per session; one control plane can host
+// Bot sessions and coding sessions side by side. The engine resolves once at the
+// start of each turn and again when a turn resumes from a checkpoint.
+type ProfileResolver interface {
+	Resolve(ctx context.Context, s SessionRef) (*Profile, error)
+}
+
+// ProfileResolverFunc adapts a function to ProfileResolver.
+type ProfileResolverFunc func(ctx context.Context, s SessionRef) (*Profile, error)
+
+func (f ProfileResolverFunc) Resolve(ctx context.Context, s SessionRef) (*Profile, error) {
+	return f(ctx, s)
+}
+
+// PromptContext is what the engine knows when it builds the system prompt.
+type PromptContext struct {
+	// Snapshot of the primary computer's workspace; nil when there is none or it
+	// could not be taken.
+	Snapshot *protocol.WorkspaceSnapshotResult
+	// EnabledTools are the model-facing names offered this turn, after filtering by
+	// runner capability and availability.
+	EnabledTools map[string]bool
+	// MCPInstructions are the connected MCP servers' usage notes.
+	MCPInstructions string
+	// AppendSystemPrompt is the session's own addition (user or role prompt).
+	AppendSystemPrompt string
+	// Plan is set while the session is in plan mode.
+	Plan bool
+}
+
+// Profile is everything scenario-specific about a session.
+type Profile struct {
+	// Name is for logs and metrics only ("coding", "office", "swe").
+	Name          string
+	SystemPrompt  func(PromptContext) string
+	CompactPrompt string
+	Tools         []Tool
+	// Device is the user's own computer when it is connected and granted for this
+	// session; nil otherwise. Tools with TargetDevice run there.
+	Device *Device
+	Rules  Rules
+	// Reminders are evaluated before each model call; each may inject one message.
+	Reminders []Reminder
+	// Subagents are the agent types the agent.spawn tool may start, keyed by type.
+	Subagents map[string]Subagent
+	// Waitables are the event kinds the wait.for tool may wait on.
+	Waitables []Waitable
+	// DescribeActivity optionally turns a tool call into a one-line activity step.
+	DescribeActivity func(ToolCall) string
+	// Lifecycle is optional.
+	Lifecycle Lifecycle
+}
+
+// Tool looks up a profile tool by its model-facing name.
+func (p *Profile) Tool(name string) (Tool, bool) {
+	for _, t := range p.Tools {
+		if t.Spec.Name == name {
+			return t, true
+		}
+	}
+	return Tool{}, false
+}
+
+// Specs returns the model-facing specs of the profile's tools.
+func (p *Profile) Specs() []llm.ToolSpec {
+	out := make([]llm.ToolSpec, 0, len(p.Tools))
+	for _, t := range p.Tools {
+		out = append(out, t.Spec)
+	}
+	return out
+}
+
+// DeviceGrant is the user's standing permission for their own computer. It belongs
+// to the user and device, not to a session.
+type DeviceGrant string
+
+const (
+	GrantNever DeviceGrant = "never" // device tools are not offered
+	GrantAsk   DeviceGrant = "ask"   // reads run; writes and commands need confirmation
+	GrantEdit  DeviceGrant = "edit"  // reads and writes run; commands need confirmation
+	GrantAll   DeviceGrant = "all"   // everything runs, except what hard rules or taint gate
+)
+
+// Device is the user's own computer, connected through the desktop vcoder-runner.
+type Device struct {
+	// RunnerID of the desktop runner; it must belong to the session's user.
+	RunnerID string
+	// Name shown to the user and the model, e.g. "kwean's MacBook".
+	Name  string
+	Grant DeviceGrant
+	// AllowRules are the "always allow this kind of action" rules the user saved
+	// from approval cards (regular expressions over the call).
+	AllowRules []string
+}
+
+// Usable reports whether device tools may be offered at all.
+func (d *Device) Usable() bool {
+	return d != nil && d.RunnerID != "" && d.Grant != GrantNever && d.Grant != ""
+}
+
+// Rules are a role's approval rules, regular expressions matched against
+// "<tool name> <arguments>". Invalid patterns never match.
+type Rules struct {
+	// AllowRules waive confirmation for external effects, except in tainted turns.
+	AllowRules []string
+	// RequireRules force confirmation; bash.exec calls that match become external.
+	RequireRules []string
+}
+
+// Allows returns the first allow rule matching haystack.
+func (r Rules) Allows(haystack string) (string, bool) { return firstMatch(r.AllowRules, haystack) }
+
+// Requires returns the first require rule matching haystack.
+func (r Rules) Requires(haystack string) (string, bool) { return firstMatch(r.RequireRules, haystack) }
+
+func firstMatch(patterns []string, haystack string) (string, bool) {
+	for _, p := range patterns {
+		if re, err := regexp.Compile(p); err == nil && re.MatchString(haystack) {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+// ReminderContext is what a reminder can look at.
+type ReminderContext struct {
+	Chain []session.Entry
+	// Todos loads the session's todo list on demand.
+	Todos func() []session.TodoItem
+}
+
+// Reminder may inject a user-role message (typically a <system-reminder>) before a
+// model call.
+type Reminder struct {
+	Name  string
+	Check func(ReminderContext) (message string, ok bool)
+}
+
+// Subagent is an agent type that agent.spawn can start. Subagents run on the
+// session's primary computer only; they never get device tools.
+type Subagent struct {
+	Type         string
+	Description  string
+	SystemPrompt string
+	Tools        []Tool
+	// ReadOnly subagents only get tools whose effect is none.
+	ReadOnly bool
+}
+
+// Waitable is an event kind the wait.for tool can wait on.
+type Waitable struct {
+	Kind        string
+	Description string
+}
+
+// RawArgs is a convenience for building a ToolCall in tests and adapters.
+func RawArgs(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
+}
