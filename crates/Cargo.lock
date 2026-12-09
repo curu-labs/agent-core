@@ -956,7 +956,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "vcoder-fs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "vcoder-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "vcoder-pty"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "portable-pty",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "vcoder-runner"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "vcoder-sandbox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "regex",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "vcoder-search"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "regex",
  "serde",

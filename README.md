@@ -66,7 +66,7 @@ vcoder-protocol = { git = "https://github.com/curu-labs/agent-core", tag = "v0.1
 vcoder-runner   = { git = "https://github.com/curu-labs/agent-core", tag = "v0.1.0" }
 ```
 
-Prebuilt `vcoder-runner` binaries (linux-amd64, linux-arm64, darwin-arm64, each with a `.sha256` file) are attached to every GitHub Release.
+Prebuilt `vcoder-runner` binaries (linux-amd64, linux-arm64, darwin-arm64, each with a `.sha256` file) are attached to every GitHub Release. Since v0.1.1 the Linux binaries are statically linked against musl, so they run on any distro regardless of its glibc version.
 
 Running the executor:
 

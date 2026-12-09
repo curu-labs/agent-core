@@ -38,19 +38,29 @@ jobs:
     needs: verify
     strategy:
       matrix:
+        # Linux binaries are statically linked against musl so they run on any distro a
+        # Coder workspace or office VM image happens to use, independent of its glibc.
         include:
-          - { name: linux-amd64, os: ubuntu-latest }
-          - { name: linux-arm64, os: ubuntu-24.04-arm }
-          - { name: darwin-arm64, os: macos-latest }
+          - { name: linux-amd64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: darwin-arm64, os: macos-latest, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release --locked --manifest-path crates/Cargo.toml -p vcoder-runner
+        with:
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --manifest-path crates/Cargo.toml -p vcoder-runner --target ${{ matrix.target }}
       - name: Package
         run: |
           out="vcoder-runner-${GITHUB_REF_NAME}-${{ matrix.name }}"
-          cp crates/target/release/vcoder-runner "$out"
+          cp "crates/target/${{ matrix.target }}/release/vcoder-runner" "$out"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            file "$out" | grep -q 'statically linked' || { file "$out"; echo "expected a static binary"; exit 1; }
+          fi
+          "./$out" --help >/dev/null
           shasum -a 256 "$out" > "$out.sha256"
       - uses: actions/upload-artifact@v4
         with:
