@@ -1,10 +1,11 @@
-# Owners follow TEAM_OWNERSHIP.md §4: 夏宇航 owns the Agent core, the Rust executor and the
-# agent-rpc contract. 吴 must also review the Store/Hooks surfaces the control planes plug into
-# and the wire contract, because changes there break vbot-controld and vcoder-cloud.
+# Owners follow TEAM_OWNERSHIP.md §4 (夏宇航 @xyh-123, 吴 @BigJinBigJin).
+# 夏宇航 owns the Agent core, the Rust executor and the agent-rpc contract. The Store/Hooks
+# surfaces and the wire contract that vbot-controld and vcoder-cloud plug into also request
+# 吴's review. GitHub needs one approval from any listed owner.
 *            @xyh-123
-/session/    @xyh-123 @weank1984
-/cluster/    @xyh-123 @weank1984
-/tenant/     @xyh-123 @weank1984
-/ecosystem/  @xyh-123 @weank1984
-/specs/      @xyh-123 @weank1984
-/.github/    @xyh-123 @weank1984
+/session/    @xyh-123 @BigJinBigJin
+/cluster/    @xyh-123 @BigJinBigJin
+/tenant/     @xyh-123 @BigJinBigJin
+/ecosystem/  @xyh-123 @BigJinBigJin
+/specs/      @xyh-123 @BigJinBigJin
+/.github/    @xyh-123 @BigJinBigJin
