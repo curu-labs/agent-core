@@ -40,7 +40,7 @@
 - `sandbox`：Runner `sandboxed=true` 时不确认；本机 Runner（`sandboxed=false`）要确认
 - `external`：要确认；岗位 `allow_rules` 可以放行，但被污染的回合不能放行
 
-实现为 `policy.EffectGate`；破坏性命令、受保护分支 push 等硬拦截先于它生效。引擎在 v0.3 切换到这套规则（VBOT-43）。
+实现为 `policy.EffectGate`；破坏性命令、受保护分支 push 等硬拦截先于它生效。这是会话主电脑（云端沙箱）和服务层工具的完整规则。用户自己的电脑（桌面 Runner，`sandboxed=false`）从 v0.3 起作为"我的电脑"连接器，由用户对设备的授权级别决定是否确认（见 `docs/design/v0.3-engine.md` 第 4 节，VBOT-43）。
 
 ## 版本协商
 

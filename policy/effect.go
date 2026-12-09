@@ -24,8 +24,10 @@ type EffectGateInput struct {
 //     turn is tainted.
 //
 // Hard safety denials (Broker.Evaluate's destructive-command and protected-push
-// checks) apply before this rule. Engines adopt it in agent-core v0.3, which removes
-// the permission modes; until then it is available for callers to use directly.
+// checks) apply before this rule. In the v0.3 gate (docs/design/v0.3-engine.md §4)
+// this is the whole rule for a session's primary (sandboxed) computer and for
+// service tools; the user's own computer is a device connector governed by the
+// user's device grant instead.
 func EffectGate(in EffectGateInput) Evaluation {
 	switch in.Effect {
 	case protocol.EffectNone:
