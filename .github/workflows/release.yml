@@ -58,7 +58,7 @@ jobs:
           out="vcoder-runner-${GITHUB_REF_NAME}-${{ matrix.name }}"
           cp "crates/target/${{ matrix.target }}/release/vcoder-runner" "$out"
           if [ "${{ runner.os }}" = "Linux" ]; then
-            file "$out" | grep -q 'statically linked' || { file "$out"; echo "expected a static binary"; exit 1; }
+            file "$out" | grep -Eq 'statically linked|static-pie linked' || { file "$out"; echo "expected a static binary"; exit 1; }
           fi
           "./$out" --help >/dev/null
           shasum -a 256 "$out" > "$out.sha256"
