@@ -1,0 +1,33 @@
+{
+  "name": "plan.exit",
+  "model_names": [
+    "ExitPlanMode"
+  ],
+  "executor": "engine",
+  "capability": "",
+  "since": "1.0",
+  "effect": "none",
+  "description": "Submit the plan for user approval and leave plan mode once approved.",
+  "args": {
+    "type": "object",
+    "properties": {
+      "plan": {
+        "type": "string",
+        "description": "Markdown plan"
+      }
+    },
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "string",
+    "description": "tool_result content returned to the model"
+  },
+  "examples": [
+    {
+      "name": "submit",
+      "arguments": {
+        "plan": "1. Split the lock"
+      }
+    }
+  ]
+}

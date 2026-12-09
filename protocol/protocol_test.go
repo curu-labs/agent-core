@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,6 +66,61 @@ func TestGoldenVectorsContract(t *testing.T) {
 	}
 	if evt.Kind != "approval_requested" || evt.Seq != 7 {
 		t.Fatalf("unexpected SessionEventParams: %+v", evt)
+	}
+
+	// Version negotiation (protocol 1.1).
+	if regParams.ProtocolVersion != ProtocolVersion || regParams.RunnerVersion == "" || regParams.Sandboxed == nil || *regParams.Sandboxed {
+		t.Fatalf("1.1 register params: %+v", regParams)
+	}
+	for _, c := range regParams.Capabilities {
+		found := c == "workspace.snapshot" || c == "pty"
+		for _, tool := range Tools().All() {
+			found = found || tool.Capability == c
+		}
+		if !found {
+			t.Errorf("golden capability %q is not declared by any catalogue tool", c)
+		}
+	}
+	var regResp struct {
+		Result RunnerRegisterResult `json:"result"`
+	}
+	if err := json.Unmarshal(root["runner_register_response"], &regResp); err != nil {
+		t.Fatal(err)
+	}
+	if regResp.Result.ServerVersion == "" || regResp.Result.ProtocolVersion != ProtocolVersion {
+		t.Fatalf("register response: %+v", regResp.Result)
+	}
+
+	var legacy struct {
+		Params RunnerRegisterParams `json:"params"`
+	}
+	if err := json.Unmarshal(root["runner_register_request_legacy_1_0"], &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Params.ProtocolVersion != "" || CheckRunnerProtocol(legacy.Params.ProtocolVersion) != nil || !legacy.Params.IsSandboxed() {
+		t.Fatalf("legacy 1.0 register must be accepted and default to sandboxed for cloud_vm: %+v", legacy.Params)
+	}
+	var legacyResp map[string]map[string]any
+	_ = json.Unmarshal(root["runner_register_response_legacy_1_0"], &legacyResp)
+	if _, has := legacyResp["result"]["protocol_version"]; has {
+		t.Fatal("a 1.0 runner must not receive fields it does not know")
+	}
+
+	var rejected struct {
+		Error RpcError `json:"error"`
+	}
+	if err := json.Unmarshal(root["runner_register_rejected"], &rejected); err != nil {
+		t.Fatal(err)
+	}
+	want := CheckRunnerProtocol("2.0")
+	var gotData, wantData ProtocolRejection
+	_ = json.Unmarshal(rejected.Error.Data, &gotData)
+	_ = json.Unmarshal(want.Data, &wantData)
+	// server_version (and the release named in the message) changes every release;
+	// the contract is the code, the upgrade direction and the protocol versions.
+	gotData.ServerVersion, wantData.ServerVersion = "", ""
+	if rejected.Error.Code != want.Code || !reflect.DeepEqual(gotData, wantData) || !strings.Contains(rejected.Error.Message, "upgrade the control plane") {
+		t.Fatalf("golden rejection drifted from CheckRunnerProtocol:\n got %s %s\nwant %s %s", rejected.Error.Message, rejected.Error.Data, want.Message, want.Data)
 	}
 }
 

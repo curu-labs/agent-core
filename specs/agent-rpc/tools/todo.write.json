@@ -1,0 +1,64 @@
+{
+  "name": "todo.write",
+  "model_names": [
+    "TodoWrite"
+  ],
+  "executor": "engine",
+  "capability": "",
+  "since": "1.0",
+  "effect": "none",
+  "description": "Replace the session's structured task list.",
+  "args": {
+    "type": "object",
+    "properties": {
+      "todos": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "activeForm": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "in_progress",
+                "completed"
+              ]
+            }
+          },
+          "required": [
+            "content",
+            "status"
+          ]
+        }
+      }
+    },
+    "required": [
+      "todos"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "string",
+    "description": "tool_result content returned to the model"
+  },
+  "examples": [
+    {
+      "name": "one task",
+      "arguments": {
+        "todos": [
+          {
+            "content": "Run tests",
+            "activeForm": "Running tests",
+            "status": "in_progress"
+          }
+        ]
+      }
+    }
+  ]
+}

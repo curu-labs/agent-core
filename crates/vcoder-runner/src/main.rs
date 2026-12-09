@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 use vcoder_protocol::RunnerMode;
-use vcoder_runner::{RunnerConfig, RunnerEngine};
+use vcoder_runner::{ProtocolMismatch, RunnerConfig, RunnerEngine};
 
 #[derive(Debug, Parser)]
 #[command(name = "vcoder-runner", about = "VCoder homogeneous local/VM execution daemon")]
@@ -58,7 +58,7 @@ fn main() -> anyhow::Result<()> {
                 backoff_ms = 250;
             }
             Err(err) => {
-                if cli.once {
+                if cli.once || err.downcast_ref::<ProtocolMismatch>().is_some() {
                     return Err(err);
                 }
                 eprintln!("[vcoder-runner] connection interrupted: {err}; retrying in {backoff_ms}ms");

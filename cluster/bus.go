@@ -28,6 +28,10 @@ type RunnerRoute struct {
 	LeaseID     string              `json:"lease_id"`
 	PodPeerURL  string              `json:"pod_peer_url"`
 	ExpiresAtMs int64               `json:"expires_at_ms"`
+	// Negotiated at registration so any pod can filter tools for a remote runner.
+	Capabilities    []string `json:"capabilities,omitempty"`
+	ProtocolVersion string   `json:"protocol_version,omitempty"`
+	Sandboxed       bool     `json:"sandboxed,omitempty"`
 }
 
 type RunnerDirectory interface {

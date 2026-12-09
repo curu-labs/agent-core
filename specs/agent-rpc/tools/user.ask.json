@@ -1,0 +1,64 @@
+{
+  "name": "user.ask",
+  "model_names": [
+    "AskUserQuestion"
+  ],
+  "executor": "engine",
+  "capability": "",
+  "since": "1.0",
+  "effect": "none",
+  "description": "Suspend the turn and ask the user multiple-choice questions.",
+  "args": {
+    "type": "object",
+    "properties": {
+      "questions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "question": {
+              "type": "string"
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "multiSelect": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "question",
+            "options"
+          ]
+        }
+      }
+    },
+    "required": [
+      "questions"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "string",
+    "description": "tool_result content returned to the model"
+  },
+  "examples": [
+    {
+      "name": "single question",
+      "arguments": {
+        "questions": [
+          {
+            "question": "Which approach?",
+            "options": [
+              "A (Recommended)",
+              "B"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

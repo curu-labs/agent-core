@@ -1,0 +1,26 @@
+{
+  "name": "plan.enter",
+  "model_names": [
+    "EnterPlanMode"
+  ],
+  "executor": "engine",
+  "capability": "",
+  "since": "1.0",
+  "effect": "none",
+  "description": "Switch the session into read-only plan mode.",
+  "args": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "string",
+    "description": "tool_result content returned to the model"
+  },
+  "examples": [
+    {
+      "name": "enter",
+      "arguments": {}
+    }
+  ]
+}

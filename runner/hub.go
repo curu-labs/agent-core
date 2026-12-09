@@ -33,17 +33,46 @@ type RunnerSummary struct {
 	OS            string              `json:"os"`
 	Arch          string              `json:"arch"`
 	WorkspaceRoot string              `json:"workspace_root"`
-	Capabilities  []string            `json:"capabilities"`
-	LastSeenMs    int64               `json:"last_seen_ms"`
+	// Capabilities is the effective set: what the runner reported plus what its
+	// protocol version implies (see protocol.ToolCatalog.EffectiveCapabilities).
+	Capabilities    []string `json:"capabilities"`
+	ProtocolVersion string   `json:"protocol_version"`
+	RunnerVersion   string   `json:"runner_version,omitempty"`
+	Sandboxed       bool     `json:"sandboxed"`
+	LastSeenMs      int64    `json:"last_seen_ms"`
+}
+
+// RunnerInfo is what the engine needs to know about a runner to build a turn:
+// which tools it can run, which wire names it understands, and whether it is a sandbox.
+type RunnerInfo struct {
+	Capabilities    []string
+	ProtocolVersion string
+	Sandboxed       bool
 }
 
 type connectedRunner struct {
 	info        protocol.RunnerRegisterParams
+	runnerInfo  RunnerInfo
 	leaseID     string
 	peer        *protocol.Peer
 	lastSeen    time.Time
 	streamMu    sync.RWMutex
 	streamHooks map[string]StreamCallback
+}
+
+func (cr *connectedRunner) route(podID, podPeerURL string) cluster.RunnerRoute {
+	return cluster.RunnerRoute{
+		RunnerID:        cr.info.RunnerID,
+		OrgID:           cr.info.OrgID,
+		OwnerUserID:     cr.info.OwnerUserID,
+		Mode:            cr.info.Mode,
+		PodID:           podID,
+		LeaseID:         cr.leaseID,
+		PodPeerURL:      podPeerURL,
+		Capabilities:    cr.runnerInfo.Capabilities,
+		ProtocolVersion: cr.runnerInfo.ProtocolVersion,
+		Sandboxed:       cr.runnerInfo.Sandboxed,
+	}
 }
 
 type HubOptions struct {
@@ -142,6 +171,11 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal(params, &reg); err != nil || reg.RunnerID == "" {
 				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid runner.register"}
 			}
+			// Version negotiation happens before authentication so an outdated runner
+			// gets an actionable upgrade hint instead of an opaque auth failure.
+			if rej := protocol.CheckRunnerProtocol(reg.ProtocolVersion); rej != nil {
+				return nil, rej
+			}
 
 			// Authenticate via signed JWT device token if `authn` is enabled, else static token / dev `org:user` check.
 			if h.authn != nil && h.authn.Enabled() {
@@ -183,8 +217,14 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 			}
 
 			leaseID := "lease_" + uuid.NewString()
+			runnerProtocol := protocol.EffectiveProtocolVersion(reg.ProtocolVersion)
 			cr := &connectedRunner{
-				info:        reg,
+				info: reg,
+				runnerInfo: RunnerInfo{
+					Capabilities:    protocol.Tools().EffectiveCapabilities(reg.Capabilities, runnerProtocol),
+					ProtocolVersion: runnerProtocol,
+					Sandboxed:       reg.IsSandboxed(),
+				},
 				leaseID:     leaseID,
 				peer:        peer,
 				lastSeen:    time.Now(),
@@ -199,10 +239,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 			boundRunnerID = reg.RunnerID
 			entry = cr
 			if h.dir != nil {
-				_ = h.dir.PutRoute(ctx, cluster.RunnerRoute{
-					RunnerID: reg.RunnerID, OrgID: reg.OrgID, OwnerUserID: reg.OwnerUserID,
-					Mode: reg.Mode, PodID: h.podID, LeaseID: leaseID, PodPeerURL: h.podPeerURL,
-				}, 30*time.Second)
+				_ = h.dir.PutRoute(ctx, cr.route(h.podID, h.podPeerURL), 30*time.Second)
 			}
 			for _, ch := range h.readyWaiters[reg.RunnerID] {
 				close(ch)
@@ -210,11 +247,17 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 			delete(h.readyWaiters, reg.RunnerID)
 			h.mu.Unlock()
 
-			return protocol.RunnerRegisterResult{
+			res := protocol.RunnerRegisterResult{
 				LeaseID:             leaseID,
 				HeartbeatIntervalMs: 5000,
-				ServerVersion:       "0.2.0",
-			}, nil
+				ServerVersion:       protocol.CoreVersion,
+			}
+			// Answer in the runner's own dialect: a 1.0 runner never sent a version
+			// and gets none back, a newer one learns which version the server speaks.
+			if reg.ProtocolVersion != "" {
+				res.ProtocolVersion = protocol.ProtocolVersion
+			}
+			return res, nil
 		},
 		func(method string, params json.RawMessage) {
 			switch method {
@@ -228,15 +271,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 						cr.lastSeen = time.Now()
 					}
 					if current && h.dir != nil {
-						_ = h.dir.RefreshRoute(context.Background(), cluster.RunnerRoute{
-							RunnerID:    cr.info.RunnerID,
-							OrgID:       cr.info.OrgID,
-							OwnerUserID: cr.info.OwnerUserID,
-							Mode:        cr.info.Mode,
-							PodID:       h.podID,
-							LeaseID:     cr.leaseID,
-							PodPeerURL:  h.podPeerURL,
-						}, 30*time.Second)
+						_ = h.dir.RefreshRoute(context.Background(), cr.route(h.podID, h.podPeerURL), 30*time.Second)
 					}
 					h.mu.Unlock()
 				}
@@ -325,17 +360,44 @@ func (h *Hub) ListRunners(_ context.Context, caller tenant.Principal) []RunnerSu
 			continue
 		}
 		out = append(out, RunnerSummary{
-			RunnerID:      cr.info.RunnerID,
-			Mode:          cr.info.Mode,
-			Hostname:      cr.info.Hostname,
-			OS:            cr.info.OS,
-			Arch:          cr.info.Arch,
-			WorkspaceRoot: cr.info.WorkspaceRoot,
-			Capabilities:  cr.info.Capabilities,
-			LastSeenMs:    cr.lastSeen.UnixMilli(),
+			RunnerID:        cr.info.RunnerID,
+			Mode:            cr.info.Mode,
+			Hostname:        cr.info.Hostname,
+			OS:              cr.info.OS,
+			Arch:            cr.info.Arch,
+			WorkspaceRoot:   cr.info.WorkspaceRoot,
+			Capabilities:    cr.runnerInfo.Capabilities,
+			ProtocolVersion: cr.runnerInfo.ProtocolVersion,
+			RunnerVersion:   cr.info.RunnerVersion,
+			Sandboxed:       cr.runnerInfo.Sandboxed,
+			LastSeenMs:      cr.lastSeen.UnixMilli(),
 		})
 	}
 	return out
+}
+
+// RunnerInfo returns the negotiated capabilities, protocol version and sandbox flag
+// of an online runner, whether it is connected to this pod or a peer pod.
+func (h *Hub) RunnerInfo(ctx context.Context, runnerID string) (RunnerInfo, bool) {
+	if h == nil || runnerID == "" {
+		return RunnerInfo{}, false
+	}
+	h.mu.RLock()
+	local := h.runners[runnerID]
+	h.mu.RUnlock()
+	if local != nil {
+		return local.runnerInfo, true
+	}
+	if h.dir != nil {
+		if route, ok, err := h.dir.GetRoute(ctx, runnerID); err == nil && ok {
+			return RunnerInfo{
+				Capabilities:    route.Capabilities,
+				ProtocolVersion: protocol.EffectiveProtocolVersion(route.ProtocolVersion),
+				Sandboxed:       route.Sandboxed,
+			}, true
+		}
+	}
+	return RunnerInfo{}, false
 }
 
 func checkOwner(caller tenant.Principal, orgID, ownerUserID string, _ protocol.RunnerMode) error {
@@ -632,6 +694,20 @@ func (h *Hub) ExecuteTool(ctx context.Context, runnerID string, params protocol.
 }
 
 func (h *Hub) executeLocal(ctx context.Context, cr *connectedRunner, params protocol.ToolExecuteParams, onStream StreamCallback) (protocol.ToolExecuteResult, error) {
+	// Callers may pass a canonical, model ("Read") or legacy name; the runner gets the
+	// name its protocol version dispatches, and never a tool it did not advertise.
+	catalog := protocol.Tools()
+	if !catalog.Supports(params.ToolName, cr.runnerInfo.Capabilities) {
+		t, _ := catalog.Lookup(params.ToolName)
+		return protocol.ToolExecuteResult{
+			ExecutionID: params.ExecutionID,
+			Status:      protocol.ToolStatusError,
+			Output: fmt.Sprintf("runner %s does not support %s (missing capability %q, runner protocol %s); upgrade vcoder-runner to agent-core %s",
+				cr.info.RunnerID, t.Name, t.Capability, cr.runnerInfo.ProtocolVersion, protocol.CoreVersion),
+		}, nil
+	}
+	params.ToolName = catalog.WireName(params.ToolName, cr.runnerInfo.ProtocolVersion)
+
 	if onStream != nil {
 		cr.streamMu.Lock()
 		cr.streamHooks[params.ExecutionID] = onStream

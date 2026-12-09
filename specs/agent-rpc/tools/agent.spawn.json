@@ -1,0 +1,49 @@
+{
+  "name": "agent.spawn",
+  "model_names": [
+    "Agent"
+  ],
+  "executor": "engine",
+  "capability": "",
+  "since": "1.0",
+  "effect": "none",
+  "description": "Run a subagent in an isolated context; each of its tool calls is gated on its own.",
+  "args": {
+    "type": "object",
+    "properties": {
+      "subagent_type": {
+        "type": "string",
+        "enum": [
+          "Explore",
+          "Plan",
+          "general-purpose"
+        ]
+      },
+      "description": {
+        "type": "string"
+      },
+      "prompt": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "description",
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "string",
+    "description": "tool_result content returned to the model"
+  },
+  "examples": [
+    {
+      "name": "explore",
+      "arguments": {
+        "subagent_type": "Explore",
+        "description": "find lock usage",
+        "prompt": "List every caller of Store.Save"
+      }
+    }
+  ]
+}

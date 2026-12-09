@@ -79,12 +79,30 @@ type RunnerRegisterParams struct {
 	WorkspaceRoot string     `json:"workspace_root"`
 	Capabilities  []string   `json:"capabilities"`
 	AuthToken     string     `json:"auth_token,omitempty"`
+	// Since protocol 1.1. Empty ProtocolVersion means a pre-negotiation 1.0 runner.
+	ProtocolVersion string `json:"protocol_version,omitempty"`
+	RunnerVersion   string `json:"runner_version,omitempty"`
+	// Sandboxed reports whether the runner's workspace is an isolated sandbox (cloud
+	// VM / Coder workspace) rather than the user's own machine. Nil means unreported,
+	// which is treated as sandboxed only for cloud_vm runners.
+	Sandboxed *bool `json:"sandboxed,omitempty"`
+}
+
+// IsSandboxed resolves the reported sandbox flag, defaulting by mode for runners
+// that predate it: cloud VMs are sandboxes, desktop runners are not.
+func (p RunnerRegisterParams) IsSandboxed() bool {
+	if p.Sandboxed != nil {
+		return *p.Sandboxed
+	}
+	return p.Mode == RunnerModeCloudVM
 }
 
 type RunnerRegisterResult struct {
 	LeaseID             string `json:"lease_id"`
 	HeartbeatIntervalMs uint64 `json:"heartbeat_interval_ms"`
 	ServerVersion       string `json:"server_version"`
+	// Since protocol 1.1: the protocol version the server will speak on this connection.
+	ProtocolVersion string `json:"protocol_version,omitempty"`
 }
 
 type RunnerHeartbeatParams struct {

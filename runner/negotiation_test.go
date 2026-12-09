@@ -1,0 +1,135 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/curu-labs/agent-core/cluster"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/gorilla/websocket"
+)
+
+func dialHub(t *testing.T, hub *Hub, onCall func(method string, params json.RawMessage) (any, *protocol.RpcError)) (*protocol.Peer, context.Context) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var handler protocol.RequestHandler
+	if onCall != nil {
+		handler = func(_ context.Context, method string, params json.RawMessage) (any, *protocol.RpcError) {
+			return onCall(method, params)
+		}
+	}
+	peer := protocol.NewPeer(conn, handler, nil)
+	t.Cleanup(peer.Close)
+	go peer.Serve(ctx)
+	return peer, ctx
+}
+
+func TestRegisterRejectsUnsupportedProtocolMajor(t *testing.T) {
+	hub := NewHub("")
+	peer, ctx := dialHub(t, hub, nil)
+	var res protocol.RunnerRegisterResult
+	err := peer.Call(ctx, "runner.register", protocol.RunnerRegisterParams{
+		RunnerID: "future", Mode: protocol.RunnerModeCloudVM, ProtocolVersion: "2.0", Capabilities: []string{"fs.read"},
+	}, &res)
+	var rpcErr *protocol.RpcError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.CodeProtocolUnsupported || !strings.Contains(rpcErr.Message, "upgrade") {
+		t.Fatalf("want protocol rejection with upgrade hint, got %v", err)
+	}
+	if _, ok := hub.RunnerInfo(ctx, "future"); ok {
+		t.Fatal("a rejected runner must not be routable")
+	}
+}
+
+func TestRegisterNegotiatesVersionAndSandbox(t *testing.T) {
+	dir := cluster.NewMemoryRunnerDirectory()
+	hub := NewClusterHub("", HubOptions{PodID: "pod", Directory: dir})
+	peer, ctx := dialHub(t, hub, nil)
+	no := false
+	var res protocol.RunnerRegisterResult
+	if err := peer.Call(ctx, "runner.register", protocol.RunnerRegisterParams{
+		RunnerID: "new", Mode: protocol.RunnerModeCloudVM, ProtocolVersion: "1.1", RunnerVersion: "0.2.0",
+		Sandboxed: &no, Capabilities: []string{"fs.read"},
+	}, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.ServerVersion != protocol.CoreVersion || res.ProtocolVersion != protocol.ProtocolVersion {
+		t.Fatalf("register result: %+v", res)
+	}
+	info, ok := hub.RunnerInfo(ctx, "new")
+	if !ok || info.Sandboxed || info.ProtocolVersion != "1.1" || !slices.Equal(info.Capabilities, []string{"fs.read"}) {
+		t.Fatalf("explicit sandboxed=false must win over cloud_vm mode, capabilities taken as reported: %+v", info)
+	}
+	// Peer pods see the same negotiated view through the shared directory.
+	route, ok, _ := dir.GetRoute(ctx, "new")
+	if !ok || route.ProtocolVersion != "1.1" || route.Sandboxed || !slices.Equal(route.Capabilities, []string{"fs.read"}) {
+		t.Fatalf("route: %+v", route)
+	}
+}
+
+func TestLegacyRegisterGetsLegacyResponse(t *testing.T) {
+	hub := NewHub("")
+	peer, ctx := dialHub(t, hub, nil)
+	var raw json.RawMessage
+	if err := peer.Call(ctx, "runner.register", protocol.RunnerRegisterParams{
+		RunnerID: "old", Mode: protocol.RunnerModeDesktopLocal, Capabilities: []string{"fs.read", "bash.exec"},
+	}, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "protocol_version") {
+		t.Fatalf("1.0 runner must not get protocol_version: %s", raw)
+	}
+	info, _ := hub.RunnerInfo(ctx, "old")
+	if info.ProtocolVersion != protocol.LegacyProtocolVersion || info.Sandboxed {
+		t.Fatalf("legacy desktop runner: %+v", info)
+	}
+	if !slices.Contains(info.Capabilities, "bash.background") || !slices.Contains(info.Capabilities, "worktree") {
+		t.Fatalf("1.0 runners dispatched TaskOutput/EnterWorktree without advertising them: %v", info.Capabilities)
+	}
+}
+
+func TestExecuteToolSendsCanonicalAndRefusesMissingCapability(t *testing.T) {
+	hub := NewHub("")
+	got := make(chan string, 4)
+	peer, ctx := dialHub(t, hub, func(method string, params json.RawMessage) (any, *protocol.RpcError) {
+		var p protocol.ToolExecuteParams
+		_ = json.Unmarshal(params, &p)
+		got <- p.ToolName
+		return protocol.ToolExecuteResult{ExecutionID: p.ExecutionID, Status: protocol.ToolStatusOk}, nil
+	})
+	if err := peer.Call(ctx, "runner.register", protocol.RunnerRegisterParams{
+		RunnerID: "r", Mode: protocol.RunnerModeCloudVM, ProtocolVersion: "1.1", Capabilities: []string{"fs.read", "bash.background"},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for in, want := range map[string]string{"Read": "fs.read", "TaskOutput": "bash.task_output"} {
+		if _, err := hub.ExecuteTool(ctx, "r", protocol.ToolExecuteParams{ToolName: in, Arguments: json.RawMessage(`{}`)}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if name := <-got; name != want {
+			t.Errorf("%s went over the wire as %q, want %q", in, name, want)
+		}
+	}
+	res, err := hub.ExecuteTool(ctx, "r", protocol.ToolExecuteParams{ToolName: "Bash", Arguments: json.RawMessage(`{"command":"id"}`)}, nil)
+	if err != nil || res.Status != protocol.ToolStatusError || !strings.Contains(res.Output, `missing capability "bash.exec"`) {
+		t.Fatalf("unsupported tool must fail without reaching the runner: %+v %v", res, err)
+	}
+	select {
+	case name := <-got:
+		t.Fatalf("runner received %s despite lacking its capability", name)
+	default:
+	}
+}

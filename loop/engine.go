@@ -28,6 +28,34 @@ type RunnerClient interface {
 	ExecuteTool(ctx context.Context, runnerID string, params protocol.ToolExecuteParams, onStream runner.StreamCallback) (protocol.ToolExecuteResult, error)
 }
 
+// RunnerInfoProvider is implemented by *runner.Hub. When the RunnerClient provides
+// it, the engine hides tools the session's runner did not advertise.
+type RunnerInfoProvider interface {
+	RunnerInfo(ctx context.Context, runnerID string) (runner.RunnerInfo, bool)
+}
+
+// filterSpecsByRunner drops runner-executed tools whose capability the runner lacks.
+// Without runner information (offline, or a client without RunnerInfoProvider) the
+// specs are returned unchanged and the hub reports unsupported tools at call time.
+func (e *Engine) filterSpecsByRunner(ctx context.Context, runnerID string, specs []llm.ToolSpec) []llm.ToolSpec {
+	ip, ok := e.runners.(RunnerInfoProvider)
+	if !ok || runnerID == "" {
+		return specs
+	}
+	info, ok := ip.RunnerInfo(ctx, runnerID)
+	if !ok {
+		return specs
+	}
+	catalog := protocol.Tools()
+	out := specs[:0:0]
+	for _, spec := range specs {
+		if catalog.Supports(spec.Name, info.Capabilities) {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
+
 type sessionRuntime struct {
 	mu            sync.Mutex
 	running       bool
@@ -698,6 +726,7 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 			}
 			toolSpecs = FilterSpecsByBotProfile(toolSpecs, botProf)
 		}
+		toolSpecs = e.filterSpecsByRunner(bg, meta.RunnerID, toolSpecs)
 		enabledMap := make(map[string]bool, len(toolSpecs))
 		for _, ts := range toolSpecs {
 			enabledMap[ts.Name] = true
@@ -1717,7 +1746,7 @@ func (e *Engine) runSubagentSync(ctx context.Context, parentMeta session.Session
 		Blocks:    []session.ContentBlock{{Type: "text", Text: args.Prompt}},
 	})
 
-	allowedTools := llm.CLIParityToolSpecs(def.DisallowedTools)
+	allowedTools := e.filterSpecsByRunner(bg, parentMeta.RunnerID, llm.CLIParityToolSpecs(def.DisallowedTools))
 	var finalReport string
 
 	for step := 0; step < e.cfg.MaxSubagentSteps; step++ {
@@ -1840,9 +1869,11 @@ func (e *Engine) dispatchApprovedRunnerTool(ctx context.Context, meta session.Se
 		IdempotencyKey: idemKey,
 		SessionID:      meta.SessionID,
 		TurnID:         turnID,
-		ToolName:       tc.Name,
-		Arguments:      tc.Arguments,
-		TimeoutMs:      60_000,
+		// The model calls tools by Profile name ("Read"); the wire carries only the
+		// canonical operation name ("fs.read"). The hub downgrades it for 1.0 runners.
+		ToolName:  protocol.Tools().Canonical(tc.Name),
+		Arguments: tc.Arguments,
+		TimeoutMs: 60_000,
 	}, func(chunk protocol.ToolStreamParams) {
 		_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "tool_stream", map[string]any{
 			"execution_id": execID,

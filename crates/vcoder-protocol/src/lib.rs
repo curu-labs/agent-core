@@ -6,6 +6,69 @@ use serde_json::Value;
 
 pub const JSONRPC_VERSION: &str = "2.0";
 
+/// agent-rpc wire protocol version spoken by this release; must equal
+/// `protocol.ProtocolVersion` on the Go side (checked against golden_vectors.json).
+pub const PROTOCOL_VERSION: &str = "1.1";
+
+/// Error code the control plane returns when it does not speak the runner's protocol major.
+pub const CODE_PROTOCOL_UNSUPPORTED: i32 = -32010;
+
+/// One runner-executed operation of the tool catalogue (`specs/agent-rpc/tools/*.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunnerTool {
+    /// Canonical operation name, the name the control plane sends.
+    pub name: &'static str,
+    /// Capability advertised in `runner.register`.
+    pub capability: &'static str,
+    /// Names still accepted for compatibility: the model-facing names older control
+    /// planes sent (`Read`) and protocol 1.0 names (`TaskOutput`). Kept for one minor
+    /// version; removed in protocol 1.2.
+    pub aliases: &'static [&'static str],
+}
+
+/// Every operation this runner executes. The contract tests check this table against
+/// the catalogue in both directions, so it cannot drift from `specs/agent-rpc/tools`.
+pub const RUNNER_TOOLS: &[RunnerTool] = &[
+    RunnerTool { name: "fs.read", capability: "fs.read", aliases: &["Read"] },
+    RunnerTool { name: "fs.read_raw", capability: "fs.read", aliases: &[] },
+    RunnerTool { name: "fs.write", capability: "fs.write", aliases: &["Write"] },
+    RunnerTool { name: "fs.write_raw", capability: "fs.write", aliases: &[] },
+    RunnerTool { name: "fs.edit", capability: "fs.edit", aliases: &["Edit"] },
+    RunnerTool { name: "search.glob", capability: "search.glob", aliases: &["Glob"] },
+    RunnerTool { name: "search.grep", capability: "search.grep", aliases: &["Grep"] },
+    RunnerTool { name: "bash.exec", capability: "bash.exec", aliases: &["Bash"] },
+    RunnerTool { name: "bash.task_output", capability: "bash.background", aliases: &["TaskOutput"] },
+    RunnerTool { name: "bash.task_stop", capability: "bash.background", aliases: &["TaskStop"] },
+    RunnerTool { name: "worktree.enter", capability: "worktree", aliases: &["EnterWorktree"] },
+    RunnerTool { name: "worktree.exit", capability: "worktree", aliases: &["ExitWorktree"] },
+];
+
+/// Capabilities that are not tied to `tool.execute` operations.
+pub const EXTRA_CAPABILITIES: &[&str] = &["workspace.snapshot", "pty"];
+
+/// Resolves a canonical name or compatibility alias to its runner operation.
+pub fn resolve_runner_tool(name: &str) -> Option<&'static RunnerTool> {
+    RUNNER_TOOLS
+        .iter()
+        .find(|t| t.name == name || t.aliases.contains(&name))
+}
+
+/// The capability list a runner advertises: every tool capability plus the extras,
+/// deduplicated in a stable order.
+pub fn runner_capabilities() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for cap in RUNNER_TOOLS
+        .iter()
+        .map(|t| t.capability)
+        .chain(EXTRA_CAPABILITIES.iter().copied())
+    {
+        if !out.iter().any(|c| c == cap) {
+            out.push(cap.to_string());
+        }
+    }
+    out
+}
+
 /// JSON-RPC 2.0 request/response identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -201,6 +264,15 @@ pub struct RunnerRegisterParams {
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
+    /// Since protocol 1.1; absent means a pre-negotiation 1.0 runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_version: Option<String>,
+    /// Whether the workspace is an isolated sandbox (cloud VM / Coder workspace)
+    /// rather than the user's own machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandboxed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +280,9 @@ pub struct RunnerRegisterResult {
     pub lease_id: String,
     pub heartbeat_interval_ms: u64,
     pub server_version: String,
+    /// Since protocol 1.1: the protocol version the server speaks on this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,5 +597,80 @@ mod tests {
             serde_json::from_value(evt_notif.params.unwrap()).unwrap();
         assert_eq!(evt_params.kind, "approval_requested");
         assert_eq!(evt_params.seq, 7);
+
+        // 6. version negotiation (protocol 1.1)
+        assert_eq!(reg_params.protocol_version.as_deref(), Some(PROTOCOL_VERSION));
+        assert!(reg_params.runner_version.is_some());
+        assert_eq!(reg_params.sandboxed, Some(false));
+        assert_eq!(reg_params.capabilities, runner_capabilities(), "golden capabilities must equal what this runner advertises");
+        assert_eq!(reg_res.protocol_version.as_deref(), Some(PROTOCOL_VERSION));
+
+        // 7. a 1.0 register (no version fields) still parses, and so does the reply to it
+        let legacy: RunnerRegisterParams =
+            serde_json::from_value(root["runner_register_request_legacy_1_0"]["params"].clone()).unwrap();
+        assert_eq!(legacy.protocol_version, None);
+        assert_eq!(legacy.sandboxed, None);
+        let legacy_res: RunnerRegisterResult =
+            serde_json::from_value(root["runner_register_response_legacy_1_0"]["result"].clone()).unwrap();
+        assert_eq!(legacy_res.protocol_version, None);
+
+        // 8. rejection carries the dedicated code the runner reports to the operator
+        let rej_str = serde_json::to_string(&root["runner_register_rejected"]).unwrap();
+        let RpcEnvelope::Response(rej) = RpcEnvelope::parse_json(&rej_str).unwrap() else {
+            panic!("expected Response");
+        };
+        let err = rej.error.expect("rejection has an error");
+        assert_eq!(err.code, CODE_PROTOCOL_UNSUPPORTED);
+        assert!(err.message.contains("upgrade"));
+    }
+
+    fn load_tool_catalog() -> Vec<Value> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/agent-rpc/tools");
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("read specs/agent-rpc/tools") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                let raw = std::fs::read_to_string(&path).unwrap();
+                out.push(serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display())));
+            }
+        }
+        assert!(!out.is_empty());
+        out
+    }
+
+    /// RUNNER_TOOLS and the catalogue must describe the same set of operations, with
+    /// the same capabilities, and every model-facing or legacy name must stay
+    /// dispatchable for one minor version.
+    #[test]
+    fn runner_tools_match_catalog() {
+        let catalog = load_tool_catalog();
+        let runner_entries: Vec<&Value> = catalog.iter().filter(|t| t["executor"] == "runner").collect();
+        for t in &runner_entries {
+            let name = t["name"].as_str().unwrap();
+            let tool = RUNNER_TOOLS
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("catalogue runner tool {name} is not implemented by vcoder-runner"));
+            assert_eq!(tool.capability, t["capability"].as_str().unwrap(), "{name} capability");
+            let mut compat: Vec<&str> = t["model_names"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            if let Some(legacy) = t.get("legacy_name").and_then(Value::as_str) {
+                compat.push(legacy);
+            }
+            for alias in compat {
+                assert!(tool.aliases.contains(&alias), "{name}: alias {alias} must stay dispatchable");
+                assert_eq!(resolve_runner_tool(alias).map(|r| r.name), Some(name));
+            }
+        }
+        for tool in RUNNER_TOOLS {
+            assert!(
+                runner_entries.iter().any(|t| t["name"] == tool.name),
+                "vcoder-runner implements {} but specs/agent-rpc/tools does not declare it",
+                tool.name
+            );
+        }
+        for t in catalog.iter().filter(|t| t["executor"] != "runner") {
+            let name = t["name"].as_str().unwrap();
+            assert!(resolve_runner_tool(name).is_none(), "{name} is not a runner tool");
+        }
     }
 }

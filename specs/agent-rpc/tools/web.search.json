@@ -1,0 +1,49 @@
+{
+  "name": "web.search",
+  "model_names": [
+    "WebSearch"
+  ],
+  "executor": "engine",
+  "capability": "",
+  "since": "1.0",
+  "effect": "external",
+  "description": "Search the public web; the query leaves the sandbox.",
+  "args": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "Search query",
+        "minLength": 2
+      },
+      "allowed_domains": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "blocked_domains": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "string",
+    "description": "tool_result content returned to the model"
+  },
+  "examples": [
+    {
+      "name": "query",
+      "arguments": {
+        "query": "agent-rpc contract tests"
+      }
+    }
+  ]
+}

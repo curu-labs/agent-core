@@ -26,12 +26,33 @@ use vcoder_search::{
 };
 use ws::{WsClient, WsConnectionControl, WsFrame};
 
+/// The control plane does not speak this runner's protocol major. Reconnecting cannot
+/// help, so callers should stop and surface the message, which says what to upgrade.
+#[derive(Debug, Clone)]
+pub struct ProtocolMismatch(pub String);
+
+impl std::fmt::Display for ProtocolMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProtocolMismatch {}
+
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
     pub runner_id: String,
     pub mode: RunnerMode,
     pub workspace_root: PathBuf,
     pub auth_token: Option<String>,
+}
+
+impl RunnerConfig {
+    /// Reported as `sandboxed` in `runner.register`: a cloud VM / Coder workspace is an
+    /// isolated sandbox, a desktop runner works directly on the user's own machine.
+    pub fn sandboxed(&self) -> bool {
+        self.mode == RunnerMode::CloudVm
+    }
 }
 
 #[derive(Clone)]
@@ -498,8 +519,11 @@ impl RunnerEngine {
         if cancel_flag.load(Ordering::Relaxed) { return err_result(exec_id, "runner is stopped"); }
         let active_guard = self.effective_guard(&params.session_id);
 
-        match params.tool_name.as_str() {
-            "fs.read" | "Read" => {
+        let tool_name = resolve_runner_tool(&params.tool_name)
+            .map(|t| t.name)
+            .unwrap_or(params.tool_name.as_str());
+        match tool_name {
+            "fs.read" => {
                 let Some(path) = str_arg(args, &["file_path", "path"]) else {
                     return err_result(exec_id, "missing file_path");
                 };
@@ -585,7 +609,7 @@ impl RunnerEngine {
                     Err(e) => denied_result(exec_id, e.to_string()),
                 }
             }
-            "fs.write" | "Write" => {
+            "fs.write" => {
                 let Some(path) = str_arg(args, &["file_path", "path"]) else {
                     return err_result(exec_id, "missing file_path");
                 };
@@ -618,7 +642,7 @@ impl RunnerEngine {
                     Err(e) => err_result(exec_id, e.to_string()),
                 }
             }
-            "fs.edit" | "Edit" => {
+            "fs.edit" => {
                 let Some(path) = str_arg(args, &["file_path", "path"]) else {
                     return err_result(exec_id, "missing file_path");
                 };
@@ -665,7 +689,7 @@ impl RunnerEngine {
                     Err(e) => err_result(exec_id, e.to_string()),
                 }
             }
-            "search.glob" | "Glob" => {
+            "search.glob" => {
                 let Some(pattern) = str_arg(args, &["pattern"]) else {
                     return err_result(exec_id, "missing pattern");
                 };
@@ -683,7 +707,7 @@ impl RunnerEngine {
                     Err(e) => err_result(exec_id, e.to_string()),
                 }
             }
-            "search.grep" | "Grep" => {
+            "search.grep" => {
                 let Some(pattern) = str_arg(args, &["pattern"]) else {
                     return err_result(exec_id, "missing pattern");
                 };
@@ -717,7 +741,7 @@ impl RunnerEngine {
                     Err(e) => err_result(exec_id, e.to_string()),
                 }
             }
-            "bash.exec" | "Bash" => {
+            "bash.exec" => {
                 let Some(cmd) = str_arg(args, &["command"]) else {
                     return err_result(exec_id, "missing command");
                 };
@@ -804,7 +828,7 @@ impl RunnerEngine {
                     Err(e) => err_result(exec_id, e.to_string()),
                 }
             }
-            "TaskOutput" => {
+            "bash.task_output" => {
                 let Some(task_id) = str_arg(args, &["task_id"]) else {
                     return err_result(exec_id, "missing task_id");
                 };
@@ -823,7 +847,7 @@ impl RunnerEngine {
                     None => err_result(exec_id, format!("background task not found: {task_id}")),
                 }
             }
-            "TaskStop" => {
+            "bash.task_stop" => {
                 let Some(task_id) = str_arg(args, &["task_id"]) else {
                     return err_result(exec_id, "missing task_id");
                 };
@@ -840,7 +864,7 @@ impl RunnerEngine {
                     err_result(exec_id, format!("background task not found: {task_id}"))
                 }
             }
-            "EnterWorktree" => {
+            "worktree.enter" => {
                 let slug_raw = str_arg(args, &["name"]).unwrap_or("worktree");
                 let slug: String = slug_raw
                     .chars()
@@ -908,7 +932,7 @@ impl RunnerEngine {
                     Err(e) => err_result(exec_id, e.to_string()),
                 }
             }
-            "ExitWorktree" => {
+            "worktree.exit" => {
                 if self.locked_worktrees.lock().unwrap().contains(&params.session_id) {
                     return err_result(
                         exec_id,
@@ -963,17 +987,11 @@ impl RunnerEngine {
                 os: std::env::consts::OS.to_string(),
                 arch: std::env::consts::ARCH.to_string(),
                 workspace_root: self.guard.root().display().to_string(),
-                capabilities: vec![
-                    "fs.read".into(),
-                    "fs.write".into(),
-                    "fs.edit".into(),
-                    "search.glob".into(),
-                    "search.grep".into(),
-                    "bash.exec".into(),
-                    "workspace.snapshot".into(),
-                    "pty".into(),
-                ],
+                capabilities: runner_capabilities(),
                 auth_token: cfg.auth_token.clone(),
+                protocol_version: Some(PROTOCOL_VERSION.to_string()),
+                runner_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                sandboxed: Some(cfg.sandboxed()),
             },
         )?;
         sender.send_text(&serde_json::to_string(&reg_req)?)?;
@@ -984,6 +1002,15 @@ impl RunnerEngine {
                     if let Ok(RpcEnvelope::Response(resp)) = RpcEnvelope::parse_json(&raw) {
                         if resp.id == RpcId::from("reg_init") {
                             if let Some(err) = resp.error {
+                                if err.code == CODE_PROTOCOL_UNSUPPORTED {
+                                    return Err(ProtocolMismatch(format!(
+                                        "runner registration rejected (vcoder-runner {} speaks agent-rpc {}): {}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        PROTOCOL_VERSION,
+                                        err.message
+                                    ))
+                                    .into());
+                                }
                                 anyhow::bail!("runner registration rejected: {}", err.message);
                             }
                             let res: RunnerRegisterResult =
