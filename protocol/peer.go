@@ -17,6 +17,14 @@ var ErrPeerClosed = errors.New("rpc peer connection closed")
 type RequestHandler func(ctx context.Context, method string, params json.RawMessage) (any, *RpcError)
 type NotificationHandler func(method string, params json.RawMessage)
 
+// AfterResponse lets a RequestHandler run code once its response has been written
+// to the connection, e.g. to make a runner routable only after it has received its
+// registration result, so no request can overtake that response.
+type AfterResponse struct {
+	Result any
+	After  func()
+}
+
 // Peer multiplexes bidirectional JSON-RPC 2.0 requests, responses, and notifications
 // over a single WebSocket connection.
 type Peer struct {
@@ -105,6 +113,10 @@ func (p *Peer) handleIncomingRequest(ctx context.Context, frame RawFrame) {
 		})
 		return
 	}
+	var after func()
+	if ar, ok := res.(AfterResponse); ok {
+		res, after = ar.Result, ar.After
+	}
 	rawRes, err := json.Marshal(res)
 	if err != nil {
 		_ = p.sendFrame(RawFrame{
@@ -114,11 +126,14 @@ func (p *Peer) handleIncomingRequest(ctx context.Context, frame RawFrame) {
 		})
 		return
 	}
-	_ = p.sendFrame(RawFrame{
+	sendErr := p.sendFrame(RawFrame{
 		JSONRPC: JSONRPCVersion,
 		ID:      frame.ID,
 		Result:  rawRes,
 	})
+	if after != nil && sendErr == nil {
+		after()
+	}
 }
 
 func (p *Peer) Call(ctx context.Context, method string, params any, out any) error {

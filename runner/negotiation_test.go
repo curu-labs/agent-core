@@ -101,6 +101,43 @@ func TestLegacyRegisterGetsLegacyResponse(t *testing.T) {
 	}
 }
 
+// A runner ignores requests that arrive before its registration result (the Rust
+// runner reads frames until it sees that response), so the hub must not make the
+// runner routable before the response is on the wire. The race window is narrow,
+// so this loop catches a regression only probabilistically (it surfaced as a hung
+// bash.exec in the v0.2.0 release run under -race); the ordering itself is
+// guaranteed by protocol.AfterResponse.
+func TestRunnerIsRoutableOnlyAfterRegisterResponse(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		hub := NewHub("")
+		srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		go func() {
+			if hub.WaitForRunner(ctx, "r") == nil {
+				_, _ = hub.ExecuteTool(ctx, "r", protocol.ToolExecuteParams{ToolName: "fs.read", Arguments: json.RawMessage(`{}`)}, nil)
+			}
+		}()
+		if err := conn.WriteJSON(protocol.RawFrame{JSONRPC: "2.0", ID: json.RawMessage(`"reg"`), Method: "runner.register",
+			Params: json.RawMessage(`{"runner_id":"r","mode":"cloud_vm","hostname":"h","os":"linux","arch":"x86_64","workspace_root":"/w","capabilities":["fs.read"]}`)}); err != nil {
+			t.Fatal(err)
+		}
+		var first protocol.RawFrame
+		if err := conn.ReadJSON(&first); err != nil {
+			t.Fatal(err)
+		}
+		if !first.IsResponse() || string(first.ID) != `"reg"` {
+			t.Fatalf("iteration %d: runner got %q before its registration result", i, first.Method)
+		}
+		cancel()
+		conn.Close()
+		srv.Close()
+	}
+}
+
 func TestExecuteToolSendsCanonicalAndRefusesMissingCapability(t *testing.T) {
 	hub := NewHub("")
 	got := make(chan string, 4)

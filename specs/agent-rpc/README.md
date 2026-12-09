@@ -8,7 +8,7 @@
 | `golden_vectors.json` | 线上报文黄金样本（注册、版本协商、执行、流式、事件） |
 | `embed.go` | 把上面两者嵌入 Go 包 `agentrpc`，Go 端读到的字节与 Rust 端读盘的完全一致 |
 
-当前协议版本 **1.1**（agent-core v0.2.0）。Go 端常量 `protocol.ProtocolVersion`，Rust 端 `vcoder_protocol::PROTOCOL_VERSION`，两者由测试强制一致。
+当前协议版本 **1.1**（agent-core v0.2.0 起）。Go 端常量 `protocol.ProtocolVersion`，Rust 端 `vcoder_protocol::PROTOCOL_VERSION`，两者由测试强制一致。
 
 ## 核心契约原则
 

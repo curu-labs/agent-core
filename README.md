@@ -55,15 +55,15 @@ An empty or unrecognised value is treated as `office`.
 Go:
 
 ```sh
-go get github.com/curu-labs/agent-core@v0.2.0
+go get github.com/curu-labs/agent-core@v0.2.1
 ```
 
 Rust (both the Go and Rust sides take the same tag):
 
 ```toml
 [dependencies]
-vcoder-protocol = { git = "https://github.com/curu-labs/agent-core", tag = "v0.2.0" }
-vcoder-runner   = { git = "https://github.com/curu-labs/agent-core", tag = "v0.2.0" }
+vcoder-protocol = { git = "https://github.com/curu-labs/agent-core", tag = "v0.2.1" }
+vcoder-runner   = { git = "https://github.com/curu-labs/agent-core", tag = "v0.2.1" }
 ```
 
 Prebuilt `vcoder-runner` binaries (linux-amd64, linux-arm64, darwin-arm64, each with a `.sha256` file) are attached to every GitHub Release. Since v0.1.1 the Linux binaries are statically linked against musl, so they run on any distro regardless of its glibc version.

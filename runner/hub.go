@@ -235,16 +235,6 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 			if prev, exists := h.runners[reg.RunnerID]; exists && prev.peer != peer {
 				prev.peer.Close()
 			}
-			h.runners[reg.RunnerID] = cr
-			boundRunnerID = reg.RunnerID
-			entry = cr
-			if h.dir != nil {
-				_ = h.dir.PutRoute(ctx, cr.route(h.podID, h.podPeerURL), 30*time.Second)
-			}
-			for _, ch := range h.readyWaiters[reg.RunnerID] {
-				close(ch)
-			}
-			delete(h.readyWaiters, reg.RunnerID)
 			h.mu.Unlock()
 
 			res := protocol.RunnerRegisterResult{
@@ -257,7 +247,32 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 			if reg.ProtocolVersion != "" {
 				res.ProtocolVersion = protocol.ProtocolVersion
 			}
-			return res, nil
+			// Publish the runner only once it holds its lease. A runner drops any
+			// request that reaches it before its registration result, so routing work
+			// to it any earlier could lose that request and hang the caller.
+			publish := func() {
+				registerMu.Lock()
+				defer registerMu.Unlock()
+				if connectionClosed {
+					return
+				}
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				if prev, exists := h.runners[reg.RunnerID]; exists && prev.peer != peer {
+					prev.peer.Close()
+				}
+				h.runners[reg.RunnerID] = cr
+				boundRunnerID = reg.RunnerID
+				entry = cr
+				if h.dir != nil {
+					_ = h.dir.PutRoute(context.Background(), cr.route(h.podID, h.podPeerURL), 30*time.Second)
+				}
+				for _, ch := range h.readyWaiters[reg.RunnerID] {
+					close(ch)
+				}
+				delete(h.readyWaiters, reg.RunnerID)
+			}
+			return protocol.AfterResponse{Result: res, After: publish}, nil
 		},
 		func(method string, params json.RawMessage) {
 			switch method {
