@@ -1,0 +1,71 @@
+name: Release
+
+# One tag releases both halves of the core:
+#   - Go module  github.com/curu-labs/agent-core@vX.Y.Z  (resolved by the Go proxy from the tag)
+#   - Rust crates via   { git = "https://github.com/curu-labs/agent-core", tag = "vX.Y.Z" }
+# plus prebuilt vcoder-runner binaries attached to the GitHub Release.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify tag matches crate version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag must equal [workspace.package].version
+        run: |
+          crate_version=$(awk '/^\[workspace.package\]/{f=1} f && /^version *=/{gsub(/[" ]/,"",$0); split($0,a,"="); print a[2]; exit}' crates/Cargo.toml)
+          tag_version="${GITHUB_REF_NAME#v}"
+          echo "tag=$tag_version crates=$crate_version"
+          test "$tag_version" = "$crate_version"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: cargo test --locked --workspace --manifest-path crates/Cargo.toml
+      - run: cargo build --locked --manifest-path crates/Cargo.toml -p vcoder-runner
+      - run: VCODER_RUNNER_BIN="$PWD/crates/target/debug/vcoder-runner" go test -count=1 -race ./...
+
+  runner:
+    name: vcoder-runner ${{ matrix.name }}
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - { name: linux-amd64, os: ubuntu-latest }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: darwin-arm64, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked --manifest-path crates/Cargo.toml -p vcoder-runner
+      - name: Package
+        run: |
+          out="vcoder-runner-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          cp crates/target/release/vcoder-runner "$out"
+          shasum -a 256 "$out" > "$out.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runner-${{ matrix.name }}
+          path: vcoder-runner-*
+
+  publish:
+    name: GitHub Release
+    needs: runner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

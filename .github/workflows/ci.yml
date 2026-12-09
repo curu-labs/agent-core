@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust executor (cargo test + runner build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates
+      - run: cargo test --locked --workspace --manifest-path crates/Cargo.toml
+      - run: cargo build --locked --manifest-path crates/Cargo.toml -p vcoder-runner
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vcoder-runner-debug
+          path: crates/target/debug/vcoder-runner
+          retention-days: 1
+
+  go:
+    name: Go core (-race, real runner e2e)
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/download-artifact@v4
+        with:
+          name: vcoder-runner-debug
+          path: bin
+      - run: chmod +x bin/vcoder-runner
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      # The Go brain and the Rust executor are tested at the same commit: e2e/
+      # spawns the runner built above, so they cannot drift apart unnoticed.
+      - name: go test -race
+        run: VCODER_RUNNER_BIN="$PWD/bin/vcoder-runner" go test -count=1 -race ./...
