@@ -9,6 +9,7 @@
   "effect": "none",
   "category": "read",
   "description": "Regex search over workspace file contents.",
+  "activity": "Searching for {pattern}",
   "args": {
     "type": "object",
     "properties": {

@@ -9,6 +9,7 @@
   "effect": "none",
   "category": "read",
   "description": "Read a UTF-8 text file inside the workspace, cat -n formatted.",
+  "activity": "Reading {file_path}",
   "args": {
     "type": "object",
     "properties": {

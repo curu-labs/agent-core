@@ -8,6 +8,7 @@
   "since": "1.0",
   "effect": "none",
   "description": "Switch the session into read-only plan mode.",
+  "activity": "Planning",
   "args": {
     "type": "object",
     "properties": {},

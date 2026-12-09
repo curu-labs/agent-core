@@ -68,6 +68,25 @@ func TestGoldenVectorsContract(t *testing.T) {
 		t.Fatalf("unexpected SessionEventParams: %+v", evt)
 	}
 
+	var actFrame RawFrame
+	if err := json.Unmarshal(root["activity_event_notification"], &actFrame); err != nil {
+		t.Fatalf("unmarshal activity_event_notification: %v", err)
+	}
+	var actEvt SessionEventParams
+	if err := json.Unmarshal(actFrame.Params, &actEvt); err != nil {
+		t.Fatalf("unmarshal activity SessionEventParams: %v", err)
+	}
+	var act ActivityPayload
+	dec := json.NewDecoder(strings.NewReader(string(actEvt.Payload)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&act); err != nil {
+		t.Fatalf("decode ActivityPayload: %v", err)
+	}
+	wantAct := ActivityPayload{TurnID: "turn_01", Headline: "Fixing the login page styles", Step: "Running npm test", Plan: &ActivityPlan{Done: 2, Total: 5}, Phase: ActivityWorking}
+	if actEvt.Kind != EventActivity || !act.Equal(wantAct) {
+		t.Fatalf("activity event = %s %+v", actEvt.Kind, act)
+	}
+
 	// Version negotiation (protocol 1.1).
 	if regParams.ProtocolVersion != ProtocolVersion || regParams.RunnerVersion == "" || regParams.Sandboxed == nil || *regParams.Sandboxed {
 		t.Fatalf("1.1 register params: %+v", regParams)

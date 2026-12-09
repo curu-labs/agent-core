@@ -9,6 +9,7 @@
   "effect": "none",
   "category": "read",
   "description": "List workspace files matching a glob pattern.",
+  "activity": "Finding files matching {pattern}",
   "args": {
     "type": "object",
     "properties": {

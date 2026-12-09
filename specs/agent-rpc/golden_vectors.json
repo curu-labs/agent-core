@@ -158,5 +158,26 @@
         }
       }
     }
+  },
+  "activity_event_notification": {
+    "jsonrpc": "2.0",
+    "method": "session.event",
+    "params": {
+      "session_id": "sess_01",
+      "turn_id": "turn_01",
+      "seq": 12,
+      "timestamp_ms": 1763383205000,
+      "kind": "activity",
+      "payload": {
+        "turn_id": "turn_01",
+        "headline": "Fixing the login page styles",
+        "step": "Running npm test",
+        "plan": {
+          "done": 2,
+          "total": 5
+        },
+        "phase": "working"
+      }
+    }
   }
 }

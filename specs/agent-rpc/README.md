@@ -30,6 +30,7 @@
 | `effect` | `none` 只读；`sandbox` 只改 Runner 的工作区；`external` 影响沙箱外 |
 | `effect_escalation` | `require_rules`：调用命中岗位 `require_rules` 时按 `external` 处理（`bash.exec`）；`sensitive_paths`：写 `.git/hooks`、`.git/config`、`.ssh/`、`*.env` 时按 `external` 处理（`fs.write`、`fs.edit`、`fs.write_raw`） |
 | `category` | 仅 runner 工具：`read`（读文件、搜索、读任务输出，即 effect=none 的那些）、`edit`（写文件）、`exec`（运行或停止命令、切换 worktree）。"我的电脑"的授权级别按它判断 |
+| `activity` | `activity` 事件里 `step` 的默认模板（英文），如 `Reading {file_path}`。`{参数名}` 必须是 `args` 的顶层参数，取值只取第一行、最多 80 字符。调用参数带 `description`、或 Profile 提供了 `DescribeActivity` 时，优先用它们 |
 | `args` / `result` | 参数与返回的 JSON Schema |
 | `examples` | 黄金调用。runner 工具的样例带 `expect`，Rust 单测和 Go e2e 都会对真实 Runner 执行并校验 |
 

@@ -303,3 +303,48 @@ type SessionEventParams struct {
 	Kind        string          `json:"kind"`
 	Payload     json.RawMessage `json:"payload"`
 }
+
+// EventActivity is the kind of the session event that says what the agent is
+// doing now, for clients that show progress instead of every tool call.
+const EventActivity = "activity"
+
+// ActivityPhase is the coarse state of a session's agent.
+type ActivityPhase string
+
+const (
+	ActivityWorking         ActivityPhase = "working"          // a turn is running
+	ActivityWaitingApproval ActivityPhase = "waiting_approval" // the user must approve, take over or answer
+	ActivityWaitingEvent    ActivityPhase = "waiting_event"    // waiting for an external event or a colleague
+	ActivityIdle            ActivityPhase = "idle"             // the turn ended
+)
+
+// ActivityPayload is the payload of an "activity" event. The engine sends one
+// when it changes, at most twice a second per session; a phase change is sent
+// at once.
+type ActivityPayload struct {
+	TurnID string `json:"turn_id"`
+	// Headline is the active form of the in-progress todo; it keeps its last
+	// value when no todo is in progress.
+	Headline string `json:"headline,omitempty"`
+	// Step is the current tool call in one line.
+	Step  string        `json:"step,omitempty"`
+	Plan  *ActivityPlan `json:"plan,omitempty"`
+	Phase ActivityPhase `json:"phase"`
+}
+
+// ActivityPlan counts the todo list.
+type ActivityPlan struct {
+	Done  int `json:"done"`
+	Total int `json:"total"`
+}
+
+// Equal reports whether two payloads would look the same to a client.
+func (a ActivityPayload) Equal(b ActivityPayload) bool {
+	if a.TurnID != b.TurnID || a.Headline != b.Headline || a.Step != b.Step || a.Phase != b.Phase {
+		return false
+	}
+	if a.Plan == nil || b.Plan == nil {
+		return a.Plan == b.Plan
+	}
+	return *a.Plan == *b.Plan
+}

@@ -8,6 +8,7 @@
   "since": "1.0",
   "effect": "none",
   "description": "Run a subagent in an isolated context; each of its tool calls is gated on its own.",
+  "activity": "Running a subagent",
   "args": {
     "type": "object",
     "properties": {

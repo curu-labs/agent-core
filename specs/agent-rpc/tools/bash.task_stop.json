@@ -10,6 +10,7 @@
   "effect": "sandbox",
   "category": "exec",
   "description": "Terminate a background task started by bash.exec.",
+  "activity": "Stopping background task {task_id}",
   "args": {
     "type": "object",
     "properties": {

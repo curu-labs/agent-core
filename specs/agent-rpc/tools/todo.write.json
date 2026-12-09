@@ -8,6 +8,7 @@
   "since": "1.0",
   "effect": "none",
   "description": "Replace the session's structured task list.",
+  "activity": "Updating the task list",
   "args": {
     "type": "object",
     "properties": {

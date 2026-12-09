@@ -266,6 +266,42 @@ func TestToolCategories(t *testing.T) {
 	}
 }
 
+func TestActivityStep(t *testing.T) {
+	long := strings.Repeat("x", 100)
+	cases := []struct {
+		op, args, want string
+	}{
+		{"fs.read", `{"file_path":"src/main.go","limit":10}`, "Reading src/main.go"},
+		{"bash.exec", `{"command":"go test ./...\necho done"}`, "Running go test ./..."},
+		{"bash.exec", `{"command":"` + long + `"}`, "Running " + strings.Repeat("x", 79) + "…"},
+		{"search.grep", `{"pattern":"TODO"}`, "Searching for TODO"},
+		{"worktree.enter", `{}`, "Entering worktree"},
+		{"bash.task_output", `{"task_id":7}`, "Checking background task 7"},
+		{"fs.write", `not json`, "Writing"},
+	}
+	for _, tc := range cases {
+		c, _ := Tools().Lookup(tc.op)
+		if got := c.ActivityStep(json.RawMessage(tc.args)); got != tc.want {
+			t.Errorf("%s %s: %q want %q", tc.op, tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestActivityTemplateValidation(t *testing.T) {
+	base := ToolContract{
+		Name: "x.y", Executor: ExecutorEngine, Since: "1.0", Effect: EffectNone,
+		Args: json.RawMessage(`{"properties":{"path":{}}}`), Result: json.RawMessage(`{}`),
+		Examples: []ToolExample{{Name: "e", Arguments: json.RawMessage(`{}`)}},
+	}
+	for tpl, ok := range map[string]bool{"Reading {path}": true, "": false, "Reading {file_path}": false} {
+		c := base
+		c.Activity = tpl
+		if err := c.validate(); (err == nil) != ok {
+			t.Errorf("activity %q: err = %v", tpl, err)
+		}
+	}
+}
+
 func TestProtocolNegotiation(t *testing.T) {
 	for _, v := range []string{"", "1.0", "1.1", "1.7", "v1.3.0"} {
 		if rej := CheckRunnerProtocol(v); rej != nil {

@@ -10,6 +10,7 @@
   "effect": "sandbox",
   "category": "exec",
   "description": "Create (or reuse) a git worktree under .vcoder/worktrees/<name> and confine the session to it.",
+  "activity": "Entering worktree {name}",
   "args": {
     "type": "object",
     "properties": {

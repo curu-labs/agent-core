@@ -172,6 +172,10 @@ type sessionRuntime struct {
 	profileRef    scenario.SessionRef
 	profileTurnID string
 	profileMode   protocol.PermissionMode
+	// activity reports what the agent is doing; waitingEvent is set when the
+	// turn registered a wait.for, so that it ends waiting rather than idle.
+	activity     *activityTracker
+	waitingEvent bool
 }
 
 type Config struct {
@@ -370,6 +374,7 @@ func (e *Engine) turnProfile(ctx context.Context, meta session.SessionMeta, turn
 // turnEnded reports the end of a turn to the profile's Lifecycle. A turn that
 // ends on another pod, or before its profile was resolved, resolves it now.
 func (e *Engine) turnEnded(ctx context.Context, sessionID, turnID string, status session.TurnStatus, seq uint64, quiet bool) {
+	e.activityEnded(sessionID, turnID, status)
 	rt := e.getRuntime(sessionID)
 	rt.mu.Lock()
 	p, ref := rt.profile, rt.profileRef
@@ -807,6 +812,7 @@ func (e *Engine) startHiddenTurn(ctx context.Context, sessionID, turnID string, 
 
 func (e *Engine) resumeCheckpoint(ctx context.Context, cp session.TurnCheckpoint, resolveGated func(*scenario.Profile, session.SessionMeta) (session.ContentBlock, bool)) {
 	bg := context.Background()
+	e.activityWorking(cp.SessionID, cp.TurnID)
 	rt := e.getRuntime(cp.SessionID)
 	rt.mu.Lock()
 	if cp.Tainted {
@@ -901,6 +907,7 @@ func (e *Engine) concludeIfRequested(sessionID, turnID string) bool {
 }
 
 func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID string, startIter int) {
+	e.activityWorking(sessionID, turnID)
 	rt := e.getRuntime(sessionID)
 	bg := context.Background()
 
@@ -1575,6 +1582,7 @@ func (e *Engine) runOrCheckpointSingleTool(
 	tool, ok := lookupTool(prof.Tools, tc.Name)
 	if !ok {
 		if srvName, mcpTool, isMcp := ecosystem.ParseMcpToolName(tc.Name); isMcp {
+			e.activityStep(prof, meta, turnID, scenario.Tool{}, tc)
 			if block, parked, gated := e.applyGate(prof, meta, turnID, iter, e.gateCall(ctx, prof, meta, scenario.Tool{}, tc, nil), gateApproval, nil, completedSoFar, tc, remaining); gated {
 				return block, parked
 			}
@@ -1582,6 +1590,7 @@ func (e *Engine) runOrCheckpointSingleTool(
 		}
 		return errBlock(callID, fmt.Sprintf("Tool %q is not available in this session.", tc.Name)), false
 	}
+	e.activityStep(prof, meta, turnID, tool, tc)
 	if tool.Handler != nil {
 		return e.runServiceTool(ctx, prof, meta, turnID, iter, completedSoFar, tool, tc, remaining)
 	}
@@ -1597,6 +1606,7 @@ func (e *Engine) runOrCheckpointSingleTool(
 		}
 		_ = e.store.SetTodos(bg, meta.SessionID, p.Todos)
 		_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "todos_updated", map[string]any{"todos": p.Todos})
+		e.activityTodos(meta.SessionID, p.Todos)
 		return session.ContentBlock{
 			Type:       "tool_result",
 			ToolCallID: callID,
@@ -1624,6 +1634,7 @@ func (e *Engine) runOrCheckpointSingleTool(
 			"arguments":    tc.Arguments,
 		})
 		e.notifyGate(prof, meta, turnID, questionID, gateQuestion, tc, "", cp.Tainted)
+		e.activityPhase(meta.SessionID, protocol.ActivityWaitingApproval)
 		return session.ContentBlock{}, true
 
 	case opWaitFor:
@@ -1794,6 +1805,7 @@ func (e *Engine) executeService(
 			return finishErr("failed to persist " + s.Kind + " checkpoint: " + err.Error()), false
 		}
 		e.notifyGate(prof, meta, turnID, gateID, s.Kind, tc, reason, cp.Tainted)
+		e.activityPhase(meta.SessionID, protocol.ActivityWaitingEvent)
 		if dispatch := s.Dispatch; dispatch != nil {
 			caller := tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}
 			sessionID := meta.SessionID
@@ -1868,6 +1880,7 @@ func (e *Engine) openGate(
 	}
 	_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "approval_requested", payload)
 	e.notifyGate(prof, meta, turnID, gateID, kind, tc, reason, isTainted)
+	e.activityPhase(meta.SessionID, protocol.ActivityWaitingApproval)
 	return session.ContentBlock{}, true
 }
 

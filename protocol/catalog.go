@@ -93,11 +93,56 @@ type ToolContract struct {
 	// sensitive path (fs.write, fs.edit).
 	EffectEscalation string `json:"effect_escalation,omitempty"`
 	// Category of a runner operation, which the user's device grant decides on.
-	Category    ToolCategory    `json:"category,omitempty"`
-	Description string          `json:"description"`
-	Args        json.RawMessage `json:"args"`
-	Result      json.RawMessage `json:"result"`
-	Examples    []ToolExample   `json:"examples"`
+	Category    ToolCategory `json:"category,omitempty"`
+	Description string       `json:"description"`
+	// Activity is the default one-line step shown while the call runs, e.g.
+	// "Reading {file_path}"; {arg} placeholders name top-level arguments.
+	Activity string          `json:"activity"`
+	Args     json.RawMessage `json:"args"`
+	Result   json.RawMessage `json:"result"`
+	Examples []ToolExample   `json:"examples"`
+}
+
+// activityPlaceholder matches a {arg} placeholder of an activity template.
+var activityPlaceholder = regexp.MustCompile(`\{([a-z_]+)\}`)
+
+// maxActivityArg bounds how much of one argument an activity step shows.
+const maxActivityArg = 80
+
+// ActivityStep renders the activity template for a call: each placeholder is
+// replaced by the first line of that argument, shortened to 80 characters, and
+// by nothing when the argument is absent.
+func (c ToolContract) ActivityStep(args json.RawMessage) string {
+	var parsed map[string]json.RawMessage
+	_ = json.Unmarshal(args, &parsed)
+	out := activityPlaceholder.ReplaceAllStringFunc(c.Activity, func(m string) string {
+		raw, ok := parsed[m[1:len(m)-1]]
+		if !ok {
+			return ""
+		}
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			s = string(raw)
+		}
+		return ShortLine(s, maxActivityArg)
+	})
+	return strings.Join(strings.Fields(out), " ")
+}
+
+// ShortLine returns the first non-empty line of s, cut to max runes with an
+// ellipsis.
+func ShortLine(s string, max int) string {
+	for _, line := range strings.Split(s, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			s = line
+			break
+		}
+	}
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > max {
+		return strings.TrimSpace(string(r[:max-1])) + "…"
+	}
+	return s
 }
 
 // EffectFor resolves the effect of a concrete call. With the "require_rules"
@@ -289,6 +334,18 @@ func (t ToolContract) validate() error {
 	}
 	if !json.Valid(t.Args) || !json.Valid(t.Result) {
 		return fmt.Errorf("args and result must be JSON schemas")
+	}
+	if strings.TrimSpace(t.Activity) == "" {
+		return fmt.Errorf("activity template is required")
+	}
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	_ = json.Unmarshal(t.Args, &schema)
+	for _, m := range activityPlaceholder.FindAllStringSubmatch(t.Activity, -1) {
+		if _, ok := schema.Properties[m[1]]; !ok {
+			return fmt.Errorf("activity placeholder {%s} is not an argument", m[1])
+		}
 	}
 	if len(t.Examples) == 0 {
 		return fmt.Errorf("at least one example is required")

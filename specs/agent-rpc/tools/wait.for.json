@@ -8,6 +8,7 @@
   "since": "1.1",
   "effect": "none",
   "description": "Register a wait for an event and end the turn. The engine records the wait in the session store; a later turn starts when a matching event is delivered (Engine.Deliver) or the timeout passes (Engine.FireDueWaits). The event kinds are the profile's Waitables; the engine fills them into the event enum.",
+  "activity": "Waiting for {event}",
   "args": {
     "type": "object",
     "properties": {

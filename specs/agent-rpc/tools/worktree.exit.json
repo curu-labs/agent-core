@@ -10,6 +10,7 @@
   "effect": "sandbox",
   "category": "exec",
   "description": "Return the session to the primary workspace root unless the worktree is locked.",
+  "activity": "Leaving the worktree",
   "args": {
     "type": "object",
     "properties": {},

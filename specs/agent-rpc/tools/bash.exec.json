@@ -10,6 +10,7 @@
   "effect_escalation": "require_rules",
   "category": "exec",
   "description": "Run a shell command inside the workspace, streaming stdout/stderr via tool.stream. A command matching the role's require_rules counts as external.",
+  "activity": "Running {command}",
   "args": {
     "type": "object",
     "properties": {

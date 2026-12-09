@@ -10,6 +10,7 @@
   "effect_escalation": "sensitive_paths",
   "category": "edit",
   "description": "Create or overwrite a text file inside the workspace.",
+  "activity": "Writing {file_path}",
   "args": {
     "type": "object",
     "properties": {

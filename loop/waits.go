@@ -124,6 +124,9 @@ func (e *Engine) registerWait(prof *scenario.Profile, meta session.SessionMeta, 
 		"deadline_ms":  w.DeadlineMs,
 	})
 	e.applyResultFlags(meta.SessionID, scenario.ToolResult{EndTurn: true})
+	rt.mu.Lock()
+	rt.waitingEvent = true
+	rt.mu.Unlock()
 	return session.ContentBlock{
 		Type:       "tool_result",
 		ToolCallID: tc.ID,
