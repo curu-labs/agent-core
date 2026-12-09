@@ -130,11 +130,20 @@ func (d *Device) Usable() bool {
 
 // Rules are a role's approval rules, regular expressions matched against
 // "<tool name> <arguments>". Invalid patterns never match.
+//
+// Until policy.Gate lands (v0.3 step 3) the engine applies Rules on top of
+// policy.Broker for catalogue operations only; service tools report their final
+// effect from ToolHandler.Prepare and are not matched against Rules.
 type Rules struct {
 	// AllowRules waive confirmation for external effects, except in tainted turns.
 	AllowRules []string
 	// RequireRules force confirmation; bash.exec calls that match become external.
 	RequireRules []string
+	// ConfirmWhenTainted asks for confirmation, in a tainted turn, of every call
+	// that is not read-only, even one the rules or the broker would let run.
+	//
+	// Deprecated: kept for v0.2 Bot sessions only; policy.Gate replaces it.
+	ConfirmWhenTainted bool
 }
 
 // Allows returns the first allow rule matching haystack.

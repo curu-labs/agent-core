@@ -1,13 +1,17 @@
-package llm
+package botcompat
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/curu-labs/agent-core/llm"
+)
 
 // OfficeBotToolSpecs returns workspace and interaction tools tailored for persistent VBot
 // office teammates running against their dedicated lightweight Office VM (`/workspace`).
 // Heavy IDE/SWE-only primitives (`EnterWorktree`, `ExitWorktree`, `EnterPlanMode`, `ExitPlanMode`,
 // `Agent` code subagents) are omitted by default unless explicitly listed in `explicitAllow`.
-func OfficeBotToolSpecs(explicitAllow map[string]bool) []ToolSpec {
-	base := []ToolSpec{
+func OfficeBotToolSpecs(explicitAllow map[string]bool) []llm.ToolSpec {
+	base := []llm.ToolSpec{
 		{
 			Name: "Read",
 			Description: `Reads a document, report, configuration, or data file from the Office VM workspace (/workspace).
@@ -70,7 +74,7 @@ func OfficeBotToolSpecs(explicitAllow map[string]bool) []ToolSpec {
 		for _, sp := range base {
 			have[sp.Name] = true
 		}
-		for _, cliSpec := range CLIParityToolSpecs(nil) {
+		for _, cliSpec := range llm.CLIParityToolSpecs(nil) {
 			if !have[cliSpec.Name] && explicitAllow[cliSpec.Name] {
 				base = append(base, cliSpec)
 			}

@@ -1,4 +1,9 @@
-package loop
+// Package botcompat adapts the v0.2 Bot integration (BotHooks) to the v0.3
+// scenario interfaces, and holds the office scenario until vbot-controld owns it.
+//
+// Deprecated: new code implements scenario.ProfileResolver directly. This
+// package is removed in v0.4; see docs/design/v0.3-engine.md section 7.
+package botcompat
 
 import (
 	"context"

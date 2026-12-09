@@ -50,10 +50,14 @@ var hardBlockedBashSubstrings = []string{
 	"/proc/1/environ",
 }
 
+// IsReadOnlyTool reports whether a tool never changes anything. It accepts the
+// canonical operation name ("fs.read"), the coding model name ("Read") and the
+// read-only Bot service tools.
 func IsReadOnlyTool(toolName string) bool {
 	switch toolName {
 	case "fs.read", "fs.read_raw", "Read", "search.glob", "Glob", "search.grep", "Grep", "workspace.snapshot",
-		"TodoWrite", "TaskOutput", "repo_list", "pr_list", "pr_fetch", "skill_list", "skill_load",
+		"todo.write", "TodoWrite", "bash.task_output", "TaskOutput",
+		"repo_list", "pr_list", "pr_fetch", "skill_list", "skill_load",
 		"coder_workspaces_list", "vcoder_task_status":
 		return true
 	default:
@@ -92,25 +96,33 @@ func NewBroker() *Broker {
 	}
 }
 
+// Evaluate decides a call by its canonical operation name ("bash.exec"); the
+// coding model names ("Bash") are accepted too.
 func (b *Broker) Evaluate(sessionID string, mode protocol.PermissionMode, toolName string, args json.RawMessage) Evaluation {
 	if IsReadOnlyTool(toolName) {
 		return Evaluation{Verdict: VerdictAllow}
 	}
 
 	// WebSearch always prompts with the exact outbound destination/query preview before network egress.
-	if toolName == "WebSearch" {
+	if toolName == "web.search" || toolName == "WebSearch" {
 		return Evaluation{
 			Verdict: VerdictAsk,
 			Reason:  "outbound web search requires user confirmation",
 		}
 	}
 
+	isAsk := toolName == "user.ask" || toolName == "AskUserQuestion"
+	isPlanEnter := toolName == "plan.enter" || toolName == "EnterPlanMode"
+	isPlanExit := toolName == "plan.exit" || toolName == "ExitPlanMode"
+	isAgent := toolName == "agent.spawn" || toolName == "Agent"
+	isTodo := toolName == "todo.write" || toolName == "TodoWrite"
+
 	if mode == protocol.PermissionModePlan {
 		// In Plan Mode, read-only Agent(Explore/Plan), AskUserQuestion, and ExitPlanMode are permitted.
-		if toolName == "AskUserQuestion" || toolName == "ExitPlanMode" || toolName == "EnterPlanMode" {
+		if isAsk || isPlanExit || isPlanEnter {
 			return Evaluation{Verdict: VerdictAllow}
 		}
-		if toolName == "Agent" {
+		if isAgent {
 			var ap struct {
 				SubagentType string `json:"subagent_type"`
 			}
@@ -127,10 +139,10 @@ func (b *Broker) Evaluate(sessionID string, mode protocol.PermissionMode, toolNa
 	}
 
 	// Cloud meta-tools handled directly by TurnEngine
-	if toolName == "Agent" || toolName == "TodoWrite" || toolName == "AskUserQuestion" || toolName == "EnterPlanMode" {
+	if isAgent || isTodo || isAsk || isPlanEnter {
 		return Evaluation{Verdict: VerdictAllow}
 	}
-	if toolName == "ExitPlanMode" {
+	if isPlanExit {
 		return Evaluation{
 			Verdict: VerdictAsk,
 			Reason:  "implementation plan ready for user sign-off",
@@ -200,7 +212,7 @@ func (b *Broker) Evaluate(sessionID string, mode protocol.PermissionMode, toolNa
 		if mode == protocol.PermissionModeAutoEdit || mode == protocol.PermissionModeBypass {
 			return Evaluation{Verdict: VerdictAllow}
 		}
-		ruleKey := "tool:" + toolName
+		ruleKey := "tool:" + ruleName(toolName)
 		if b.isSessionAllowed(sessionID, ruleKey) {
 			return Evaluation{Verdict: VerdictAllow, RuleKey: ruleKey}
 		}
@@ -216,9 +228,19 @@ func (b *Broker) Evaluate(sessionID string, mode protocol.PermissionMode, toolNa
 	}
 	return Evaluation{
 		Verdict: VerdictAsk,
-		Reason:  "tool execution requires confirmation: " + toolName,
-		RuleKey: "tool:" + toolName,
+		Reason:  "tool execution requires confirmation: " + ruleName(toolName),
+		RuleKey: "tool:" + ruleName(toolName),
 	}
+}
+
+// ruleName names a catalogue operation by its first model name ("fs.write" →
+// "Write") in rule keys and reasons, so that "allow for this session" rules saved
+// before the engine evaluated canonical names keep matching.
+func ruleName(toolName string) string {
+	if c, ok := protocol.Tools().Lookup(toolName); ok && len(c.ModelNames) > 0 {
+		return c.ModelNames[0]
+	}
+	return toolName
 }
 
 func (b *Broker) isSessionAllowed(sessionID, ruleKey string) bool {

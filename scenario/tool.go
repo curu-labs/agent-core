@@ -51,6 +51,10 @@ type ToolCall struct {
 	TurnID    string
 	// Tainted is set once the turn has ingested untrusted external content.
 	Tainted bool
+	// OriginPrompt is the prompt that started the turn (the user's message, or the
+	// hidden prompt of a bootstrap or wakeup turn). It may be empty after the turn
+	// was resumed from a checkpoint on another pod.
+	OriginPrompt string
 }
 
 // ToolHandler implements a service tool.
@@ -62,16 +66,25 @@ type ToolHandler interface {
 	Execute(ctx context.Context, call ToolCall) (ToolResult, error)
 }
 
+// DeniedError is returned by Prepare when policy refuses the call; the engine
+// records it as a denial rather than a tool failure.
+type DeniedError struct {
+	Reason string
+}
+
+func (e *DeniedError) Error() string { return "Permission denied: " + e.Reason }
+
 // Preflight is the result of ToolHandler.Prepare.
 type Preflight struct {
 	// Effect of this call; empty means Tool.Effect.
 	Effect protocol.ToolEffect
-	// Preview is the outbound content shown on the approval card.
+	// Preview is the outbound content shown on the pending item.
 	Preview any
 	// GateKind of the pending item if confirmation is needed: "approval" by
 	// default, "takeover" for a hand-over to the user.
 	GateKind string
-	// Reason shown on the approval card.
+	// Reason shown on the pending item: the approval card, or the item that waits
+	// on a Suspend returned by Execute.
 	Reason string
 }
 
@@ -83,13 +96,15 @@ type ToolResult struct {
 	Taint bool
 	// EndTurn finishes the turn after this result is recorded.
 	EndTurn bool
-	// Quiet finishes the turn without raising an unread notification.
+	// Quiet marks the turn as quiet: when it ends it raises no unread notification.
+	// It does not end the turn by itself.
 	Quiet bool
 	// Suspend parks the turn until Engine.ResumeGate delivers the result.
 	Suspend *Suspend
 }
 
 // Suspend parks a turn on an external result, e.g. a delegation to another Bot.
+// The pending item carries the Reason and Preview of the call's Preflight.
 type Suspend struct {
 	// Kind of the pending item, e.g. "delegation".
 	Kind string

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/loop/botcompat"
 	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/prompt"
 	"github.com/curu-labs/agent-core/protocol"
@@ -15,14 +16,14 @@ import (
 	"github.com/curu-labs/agent-core/tenant"
 )
 
-// scenarioHooks is a minimal BotHooks stub. Methods a plain text turn does not
+// scenarioHooks is a minimal botcompat.BotHooks stub. Methods a plain text turn does not
 // reach are left to the embedded nil interface so an unexpected call panics loudly.
 type scenarioHooks struct {
-	BotHooks
-	prof BotRuntimeProfile
+	botcompat.BotHooks
+	prof botcompat.BotRuntimeProfile
 }
 
-func (h *scenarioHooks) ResolveSessionBot(context.Context, string) (BotRuntimeProfile, bool) {
+func (h *scenarioHooks) ResolveSessionBot(context.Context, string) (botcompat.BotRuntimeProfile, bool) {
 	return h.prof, true
 }
 func (h *scenarioHooks) CheckBotDailyBudget(context.Context, string) error { return nil }
@@ -34,22 +35,22 @@ func (h *scenarioHooks) OnBotTurnTerminated(context.Context, string, string, ses
 func (h *scenarioHooks) EnsureRunnerAwake(context.Context, string, string, string) error {
 	return nil
 }
-func (h *scenarioHooks) ResolveBotCloudTools(context.Context, tenant.Principal, string, BotRuntimeProfile) []llm.ToolSpec {
+func (h *scenarioHooks) ResolveBotCloudTools(context.Context, tenant.Principal, string, botcompat.BotRuntimeProfile) []llm.ToolSpec {
 	return nil
 }
 
 func TestBotScenarioSelectsPromptAndTools(t *testing.T) {
 	cases := []struct {
 		name       string
-		scenario   Scenario
+		scenario   botcompat.Scenario
 		wantPrefix string
 		wantTool   string // present only in this scenario's catalogue
 		denyTool   string
 	}{
-		{"default is office", "", prompt.OfficeSyspromptPrefix, "", "EnterPlanMode"},
-		{"office", ScenarioOffice, prompt.OfficeSyspromptPrefix, "", "EnterPlanMode"},
-		{"unknown falls back to office", Scenario("bogus"), prompt.OfficeSyspromptPrefix, "", "EnterPlanMode"},
-		{"swe", ScenarioSWE, prompt.CLISyspromptPrefix, "EnterPlanMode", ""},
+		{"default is office", "", botcompat.OfficeSyspromptPrefix, "", "EnterPlanMode"},
+		{"office", botcompat.ScenarioOffice, botcompat.OfficeSyspromptPrefix, "", "EnterPlanMode"},
+		{"unknown falls back to office", botcompat.Scenario("bogus"), botcompat.OfficeSyspromptPrefix, "", "EnterPlanMode"},
+		{"swe", botcompat.ScenarioSWE, prompt.CLISyspromptPrefix, "EnterPlanMode", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,7 +81,7 @@ func TestBotScenarioSelectsPromptAndTools(t *testing.T) {
 				return llm.StreamResult{Text: "done"}, nil
 			}}
 			eng := NewEngine(store, &fakeRunner{}, policy.NewBroker(), prov, Config{MaxIterations: 3})
-			eng.SetBotHooks(&scenarioHooks{prof: BotRuntimeProfile{BotID: "b1", Name: "Bot", Scenario: tc.scenario}})
+			eng.SetProfiles(botcompat.Resolver(&scenarioHooks{prof: botcompat.BotRuntimeProfile{BotID: "b1", Name: "Bot", Scenario: tc.scenario}}, botcompat.Options{}))
 
 			liveCh, unsub := store.SubscribeEvents(sess.SessionID)
 			defer unsub()
@@ -130,8 +131,8 @@ func TestBotScenarioSelectsPromptAndTools(t *testing.T) {
 }
 
 func TestEffectiveScenario(t *testing.T) {
-	for in, want := range map[Scenario]Scenario{"": ScenarioOffice, ScenarioOffice: ScenarioOffice, ScenarioSWE: ScenarioSWE, "x": ScenarioOffice} {
-		if got := (BotRuntimeProfile{Scenario: in}).EffectiveScenario(); got != want {
+	for in, want := range map[botcompat.Scenario]botcompat.Scenario{"": botcompat.ScenarioOffice, botcompat.ScenarioOffice: botcompat.ScenarioOffice, botcompat.ScenarioSWE: botcompat.ScenarioSWE, "x": botcompat.ScenarioOffice} {
+		if got := (botcompat.BotRuntimeProfile{Scenario: in}).EffectiveScenario(); got != want {
 			t.Fatalf("EffectiveScenario(%q) = %q, want %q", in, got, want)
 		}
 	}

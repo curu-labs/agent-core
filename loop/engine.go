@@ -13,15 +13,50 @@ import (
 
 	"github.com/curu-labs/agent-core/ecosystem"
 	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/loop/botcompat"
 	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/prompt"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/queue"
 	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/scenario"
 	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/google/uuid"
 )
+
+// Engine operations, the catalogue operations the engine runs itself.
+const (
+	opTodoWrite  = "todo.write"
+	opPlanEnter  = "plan.enter"
+	opPlanExit   = "plan.exit"
+	opUserAsk    = "user.ask"
+	opAgentSpawn = "agent.spawn"
+	opWebSearch  = "web.search"
+)
+
+// Pending-item kinds the engine resolves itself; any other kind waits on ResumeGate.
+const (
+	gateApproval = "approval"
+	gateTakeover = "takeover"
+	gateQuestion = "question"
+)
+
+func isUserGate(kind string) bool {
+	return kind == gateApproval || kind == gateTakeover || kind == gateQuestion
+}
+
+func gateIDFor(kind string) string {
+	switch kind {
+	case gateApproval:
+		return "appr_" + uuid.NewString()
+	case gateTakeover:
+		return "take_" + uuid.NewString()
+	case gateQuestion:
+		return "q_" + uuid.NewString()
+	}
+	return "gate_" + uuid.NewString()
+}
 
 type RunnerClient interface {
 	WorkspaceSnapshot(ctx context.Context, runnerID string, params protocol.WorkspaceSnapshotParams) (protocol.WorkspaceSnapshotResult, error)
@@ -34,24 +69,76 @@ type RunnerInfoProvider interface {
 	RunnerInfo(ctx context.Context, runnerID string) (runner.RunnerInfo, bool)
 }
 
-// filterSpecsByRunner drops runner-executed tools whose capability the runner lacks.
-// Without runner information (offline, or a client without RunnerInfoProvider) the
-// specs are returned unchanged and the hub reports unsupported tools at call time.
-func (e *Engine) filterSpecsByRunner(ctx context.Context, runnerID string, specs []llm.ToolSpec) []llm.ToolSpec {
-	ip, ok := e.runners.(RunnerInfoProvider)
-	if !ok || runnerID == "" {
-		return specs
+// offeredTools drops runner tools whose target runner lacks the capability, and
+// device tools when there is no usable device. Without runner information
+// (offline, or a client without RunnerInfoProvider) runner tools are kept and the
+// hub reports unsupported tools at call time.
+func (e *Engine) offeredTools(ctx context.Context, tools []scenario.Tool, primaryRunnerID string, device *scenario.Device) []scenario.Tool {
+	ip, _ := e.runners.(RunnerInfoProvider)
+	type caps struct {
+		list  []string
+		known bool
 	}
-	info, ok := ip.RunnerInfo(ctx, runnerID)
-	if !ok {
-		return specs
+	byRunner := map[string]caps{}
+	capsOf := func(runnerID string) caps {
+		if c, ok := byRunner[runnerID]; ok {
+			return c
+		}
+		var c caps
+		if ip != nil && runnerID != "" {
+			if info, ok := ip.RunnerInfo(ctx, runnerID); ok {
+				c = caps{list: info.Capabilities, known: true}
+			}
+		}
+		byRunner[runnerID] = c
+		return c
 	}
 	catalog := protocol.Tools()
-	out := specs[:0:0]
-	for _, spec := range specs {
-		if catalog.Supports(spec.Name, info.Capabilities) {
-			out = append(out, spec)
+	out := make([]scenario.Tool, 0, len(tools))
+	for _, t := range tools {
+		if t.Op != "" && t.Target != "" {
+			runnerID := primaryRunnerID
+			if t.Target == scenario.TargetDevice {
+				if !device.Usable() {
+					continue
+				}
+				runnerID = device.RunnerID
+			}
+			if c := capsOf(runnerID); c.known && !catalog.Supports(t.Op, c.list) {
+				continue
+			}
 		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// lookupTool finds the tool a model call names. A call may also use the canonical
+// or legacy catalogue name of an operation ("fs.read", "bash.exec"); it then runs
+// as the profile's tool for that operation on the primary computer, never on the
+// user's device.
+func lookupTool(tools []scenario.Tool, name string) (scenario.Tool, bool) {
+	for _, t := range tools {
+		if t.Spec.Name == name {
+			return t, true
+		}
+	}
+	c, ok := protocol.Tools().Lookup(name)
+	if !ok || (name != c.Name && name != c.LegacyName) {
+		return scenario.Tool{}, false
+	}
+	for _, t := range tools {
+		if t.Op == c.Name && t.Handler == nil && t.Target != scenario.TargetDevice {
+			return t, true
+		}
+	}
+	return scenario.Tool{}, false
+}
+
+func toolSpecs(tools []scenario.Tool) []llm.ToolSpec {
+	out := make([]llm.ToolSpec, 0, len(tools))
+	for _, t := range tools {
+		out = append(out, t.Spec)
 	}
 	return out
 }
@@ -68,6 +155,10 @@ type sessionRuntime struct {
 	cancelStream  context.CancelFunc
 	cancelTool    context.CancelFunc
 	snapshotCache *protocol.WorkspaceSnapshotResult
+	// profile is the session's profile resolved for profileTurnID.
+	profile       *scenario.Profile
+	profileRef    scenario.SessionRef
+	profileTurnID string
 }
 
 type Config struct {
@@ -81,7 +172,11 @@ type Config struct {
 	WebSearch           *ecosystem.WebSearchManager
 	Hooks               *ecosystem.HookRegistry
 	Audit               *ecosystem.AuditSink
-	Bots                BotHooks
+	// Profiles decides each session's scenario. When nil, Bots is adapted through
+	// loop/botcompat, and without Bots every session gets the coding profile.
+	Profiles scenario.ProfileResolver
+	// Deprecated: set Profiles instead.
+	Bots BotHooks
 }
 
 const DefaultMaxCompactFailures = 3
@@ -94,11 +189,12 @@ type Engine struct {
 	provider llm.Provider
 	limiter  *tenant.Limiter
 	cfg      Config
-	botHooks BotHooks
 
-	mu           sync.Mutex
-	sessions     map[string]*sessionRuntime
-	compactFails map[string]int
+	mu            sync.Mutex
+	profiles      scenario.ProfileResolver
+	userProviders UserProviderResolver
+	sessions      map[string]*sessionRuntime
+	compactFails  map[string]int
 }
 
 func NewEngine(store session.Store, runners RunnerClient, broker *policy.Broker, provider llm.Provider, cfg Config) *Engine {
@@ -121,33 +217,149 @@ func NewEngine(store session.Store, runners RunnerClient, broker *policy.Broker,
 	if lim == nil {
 		lim = tenant.NewLimiter(tenant.QuotaConfig{})
 	}
-	return &Engine{
+	e := &Engine{
 		store:        store,
 		runners:      runners,
 		policy:       broker,
 		provider:     provider,
 		limiter:      lim,
 		cfg:          cfg,
-		botHooks:     cfg.Bots,
 		sessions:     make(map[string]*sessionRuntime),
 		compactFails: make(map[string]int),
 	}
+	switch {
+	case cfg.Profiles != nil:
+		e.profiles = cfg.Profiles
+	case cfg.Bots != nil:
+		e.profiles = botcompat.Resolver(cfg.Bots, e.compatOptions())
+	default:
+		e.profiles = botcompat.CodingResolver(e.compatOptions())
+	}
+	e.userProviders, _ = cfg.Bots.(UserProviderResolver)
+	return e
 }
 
-func (e *Engine) SetBotHooks(h BotHooks) {
+// SetProfiles sets the resolver that decides each session's scenario; nil
+// restores the coding profile for every session.
+func (e *Engine) SetProfiles(r scenario.ProfileResolver) {
+	if r == nil {
+		r = botcompat.CodingResolver(e.compatOptions())
+	}
 	e.mu.Lock()
-	e.botHooks = h
+	e.profiles = r
 	e.mu.Unlock()
+}
+
+// SetBotHooks is SetProfiles(botcompat.Resolver(h, ...)); a hooks value that
+// implements UserProviderResolver also picks each user's model provider.
+//
+// Deprecated: implement scenario.ProfileResolver and call SetProfiles.
+func (e *Engine) SetBotHooks(h BotHooks) {
+	var r scenario.ProfileResolver
+	if h != nil {
+		r = botcompat.Resolver(h, e.compatOptions())
+	}
+	e.SetProfiles(r)
+	up, _ := h.(UserProviderResolver)
+	e.mu.Lock()
+	e.userProviders = up
+	e.mu.Unlock()
+}
+
+// compatOptions let the built-in resolvers offer web search when a trusted
+// backend is configured.
+func (e *Engine) compatOptions() botcompat.Options {
+	return botcompat.Options{WebSearch: func() *llm.ToolSpec {
+		if ws := e.cfg.WebSearch; ws != nil && ws.Enabled() {
+			spec := ws.ToolSpec(time.Now())
+			return &spec
+		}
+		return nil
+	}}
 }
 
 func (e *Engine) DefaultProvider() llm.Provider {
 	return e.provider
 }
 
-func (e *Engine) getBotHooks() BotHooks {
+func (e *Engine) sessionRef(meta session.SessionMeta) scenario.SessionRef {
+	return scenario.SessionRef{
+		SessionID:       meta.SessionID,
+		OrgID:           meta.OrgID,
+		UserID:          meta.UserID,
+		PrimaryRunnerID: meta.RunnerID,
+		IsSidechain:     meta.IsSidechain,
+	}
+}
+
+func (e *Engine) resolveProfile(ctx context.Context, meta session.SessionMeta) (*scenario.Profile, scenario.SessionRef, error) {
+	e.mu.Lock()
+	r := e.profiles
+	e.mu.Unlock()
+	ref := e.sessionRef(meta)
+	p, err := r.Resolve(ctx, ref)
+	if err != nil {
+		return nil, ref, fmt.Errorf("resolve session profile: %w", err)
+	}
+	if err := p.Validate(); err != nil {
+		return nil, ref, err
+	}
+	return p, ref, nil
+}
+
+// beginProfile resolves the session's profile for a turn, or for a turn resuming
+// from a checkpoint, and caches it for the rest of that turn.
+func (e *Engine) beginProfile(ctx context.Context, meta session.SessionMeta, turnID string) (*scenario.Profile, error) {
+	p, ref, err := e.resolveProfile(ctx, meta)
+	if err != nil {
+		return nil, err
+	}
+	rt := e.getRuntime(meta.SessionID)
+	rt.mu.Lock()
+	rt.profile, rt.profileRef, rt.profileTurnID = p, ref, turnID
+	rt.mu.Unlock()
+	return p, nil
+}
+
+// turnProfile returns the profile cached for the turn, resolving it on first use.
+func (e *Engine) turnProfile(ctx context.Context, meta session.SessionMeta, turnID string) (*scenario.Profile, error) {
+	rt := e.getRuntime(meta.SessionID)
+	rt.mu.Lock()
+	p := rt.profile
+	cached := p != nil && rt.profileTurnID == turnID
+	rt.mu.Unlock()
+	if cached {
+		return p, nil
+	}
+	return e.beginProfile(ctx, meta, turnID)
+}
+
+// turnEnded reports the end of a turn to the profile's Lifecycle. A turn that
+// ends on another pod, or before its profile was resolved, resolves it now.
+func (e *Engine) turnEnded(ctx context.Context, sessionID, turnID string, status session.TurnStatus, seq uint64, quiet bool) {
+	rt := e.getRuntime(sessionID)
+	rt.mu.Lock()
+	p, ref := rt.profile, rt.profileRef
+	cached := p != nil && rt.profileTurnID == turnID
+	rt.mu.Unlock()
+	if !cached {
+		meta, err := e.store.GetSession(context.Background(), sessionID)
+		if err != nil {
+			return
+		}
+		if p, ref, err = e.resolveProfile(context.Background(), meta); err != nil {
+			return
+		}
+	}
+	if p.Lifecycle != nil {
+		p.Lifecycle.OnTurnEnd(ctx, scenario.TurnEnd{Session: ref, TurnID: turnID, Status: status, Seq: seq, Quiet: quiet})
+	}
+}
+
+func (e *Engine) getUserProviders() UserProviderResolver {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.botHooks
+	return e.userProviders
 }
 
 func (e *Engine) getRuntime(sessionID string) *sessionRuntime {
@@ -262,9 +474,7 @@ func (e *Engine) Cancel(ctx context.Context, sessionID string) bool {
 	rt.mu.Unlock()
 	if meta, err := e.store.GetSession(ctx, sessionID); err == nil && meta.ActiveTurnID == turnID && meta.TurnStatus == session.TurnCancelled {
 		_, _ = e.store.AppendEvent(ctx, sessionID, turnID, "turn_cancelled", map[string]any{})
-		if hooks := e.getBotHooks(); hooks != nil {
-			hooks.OnBotTurnTerminated(ctx, sessionID, turnID, session.TurnCancelled)
-		}
+		e.turnEnded(ctx, sessionID, turnID, session.TurnCancelled, 0, false)
 	}
 	return true
 }
@@ -319,7 +529,7 @@ func (e *Engine) RespondApproval(ctx context.Context, p protocol.ApprovalRespond
 	})
 
 	e.launchTurn(cp.SessionID, cp.TurnID, releaseSlot, func(turnCtx context.Context) {
-		e.resumeCheckpoint(turnCtx, cp, func(meta session.SessionMeta) session.ContentBlock {
+		e.resumeCheckpoint(turnCtx, cp, func(prof *scenario.Profile, meta session.SessionMeta) (session.ContentBlock, bool) {
 			if p.Decision == protocol.ApprovalDeny {
 				msg := "User rejected tool execution"
 				if p.Feedback != "" {
@@ -330,58 +540,21 @@ func (e *Engine) RespondApproval(ctx context.Context, p protocol.ApprovalRespond
 					ToolCallID: cp.GatedCall.ID,
 					Content:    msg,
 					IsError:    true,
+				}, false
+			}
+			tc := llm.ToolCall{ID: cp.GatedCall.ID, Name: cp.GatedCall.Name, Arguments: effectiveArgs}
+			tool, ok := lookupTool(prof.Tools, tc.Name)
+			if !ok {
+				return errBlock(tc.ID, fmt.Sprintf("Tool %q is not available in this session.", tc.Name)), false
+			}
+			if tool.Handler != nil {
+				var preview any
+				if len(cp.OutboundRequest) > 0 {
+					preview = cp.OutboundRequest
 				}
+				return e.executeService(turnCtx, prof, meta, cp.TurnID, cp.Iteration, tool, tc, cp.Reason, preview, cp.CompletedResults, pendingCalls(cp.RemainingCalls))
 			}
-			if cp.GatedCall.Name == "ExitPlanMode" {
-				_ = e.store.UpdatePermissionMode(context.Background(), cp.SessionID, protocol.PermissionModeDefault)
-				return session.ContentBlock{
-					Type:       "tool_result",
-					ToolCallID: cp.GatedCall.ID,
-					Content:    "Plan approved by user. Transitioned out of Plan Mode; you may now implement the plan.",
-				}
-			}
-			if cp.GatedCall.Name == "WebSearch" {
-				rt := e.getRuntime(cp.SessionID)
-				rt.mu.Lock()
-				rt.taintedTurn = true
-				rt.mu.Unlock()
-				return e.executeApprovedWebSearch(turnCtx, meta, cp.TurnID, llm.ToolCall{
-					ID:        cp.GatedCall.ID,
-					Name:      cp.GatedCall.Name,
-					Arguments: effectiveArgs,
-				})
-			}
-			if cp.GatedCall.Name == ToolRequestTakeover {
-				return session.ContentBlock{
-					Type:       "tool_result",
-					ToolCallID: cp.GatedCall.ID,
-					Content:    "User completed manual desktop operation and handed back control; you may take a fresh browser_snapshot and continue.",
-				}
-			}
-			if hooks := e.getBotHooks(); hooks != nil {
-				if botProf, isBot := hooks.ResolveSessionBot(context.Background(), cp.SessionID); isBot {
-					if IsBotCloudDispatchedTool(cp.GatedCall.Name) {
-						return e.executeBotCloudToolTracked(
-							turnCtx,
-							hooks,
-							tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID},
-							meta,
-							cp.TurnID,
-							botProf,
-							llm.ToolCall{
-								ID:        cp.GatedCall.ID,
-								Name:      cp.GatedCall.Name,
-								Arguments: effectiveArgs,
-							},
-						)
-					}
-				}
-			}
-			return e.dispatchApprovedRunnerTool(turnCtx, meta, cp.TurnID, llm.ToolCall{
-				ID:        cp.GatedCall.ID,
-				Name:      cp.GatedCall.Name,
-				Arguments: effectiveArgs,
-			})
+			return e.executeOp(turnCtx, prof, meta, cp.TurnID, tool, tc, true), false
 		})
 	})
 	return nil
@@ -414,25 +587,26 @@ func (e *Engine) RespondQuestion(ctx context.Context, p protocol.QuestionRespond
 	})
 
 	e.launchTurn(cp.SessionID, cp.TurnID, releaseSlot, func(turnCtx context.Context) {
-		e.resumeCheckpoint(turnCtx, cp, func(_ session.SessionMeta) session.ContentBlock {
+		e.resumeCheckpoint(turnCtx, cp, func(*scenario.Profile, session.SessionMeta) (session.ContentBlock, bool) {
 			return session.ContentBlock{
 				Type:       "tool_result",
 				ToolCallID: cp.GatedCall.ID,
 				Content:    "User answers: " + string(ansBytes),
-			}
+			}, false
 		})
 	})
 	return nil
 }
 
-// ResumeDelegation rehydrates a parked `send_message` (`GateKind == "delegation"`) checkpoint
-// on ANY pod once the consulted colleague Bot finishes its turn (zero goroutines held while waiting!).
-func (e *Engine) ResumeDelegation(ctx context.Context, gateID, sessionID, replyContent string, isErr bool) error {
+// ResumeGate delivers the result a suspended service tool was waiting for (see
+// scenario.Suspend) and resumes the turn on this pod. It rejects the pending
+// items the user resolves (approvals, takeovers, questions).
+func (e *Engine) ResumeGate(ctx context.Context, gateID, sessionID string, res scenario.ToolResult) error {
 	cp, err := e.store.Checkpoint(ctx, gateID)
 	if err != nil {
 		return err
 	}
-	if cp.GateKind != "delegation" || (sessionID != "" && sessionID != cp.SessionID) {
+	if isUserGate(cp.GateKind) || (sessionID != "" && sessionID != cp.SessionID) {
 		return session.ErrTurnNotActive
 	}
 	releaseSlot, err := e.limiter.AcquireTurnSlot(tenant.Principal{OrgID: cp.OrgID, UserID: cp.UserID})
@@ -445,16 +619,36 @@ func (e *Engine) ResumeDelegation(ctx context.Context, gateID, sessionID, replyC
 		return err
 	}
 	e.launchTurn(cp.SessionID, cp.TurnID, releaseSlot, func(turnCtx context.Context) {
-		e.resumeCheckpoint(turnCtx, cp, func(_ session.SessionMeta) session.ContentBlock {
+		e.resumeCheckpoint(turnCtx, cp, func(_ *scenario.Profile, meta session.SessionMeta) (session.ContentBlock, bool) {
+			e.applyResultFlags(meta.SessionID, res)
+			bounded := applyToolResultBudget(res.Output, e.cfg.MaxToolResultChars)
+			status := protocol.ToolStatusOk
+			if res.IsError {
+				status = protocol.ToolStatusError
+			}
+			_, _ = e.store.AppendEvent(context.Background(), meta.SessionID, cp.TurnID, "tool_finished", map[string]any{
+				"gate_id":      gateID,
+				"tool_call_id": cp.GatedCall.ID,
+				"tool_name":    cp.GatedCall.Name,
+				"status":       status,
+				"output":       bounded,
+			})
 			return session.ContentBlock{
 				Type:       "tool_result",
 				ToolCallID: cp.GatedCall.ID,
-				Content:    applyToolResultBudget(replyContent, e.cfg.MaxToolResultChars),
-				IsError:    isErr,
-			}
+				Content:    bounded,
+				IsError:    res.IsError,
+			}, false
 		})
 	})
 	return nil
+}
+
+// ResumeDelegation delivers a colleague Bot's reply to a parked send_message.
+//
+// Deprecated: use ResumeGate.
+func (e *Engine) ResumeDelegation(ctx context.Context, gateID, sessionID, replyContent string, isErr bool) error {
+	return e.ResumeGate(ctx, gateID, sessionID, scenario.ToolResult{Output: replyContent, IsError: isErr})
 }
 
 // NotifyUrgentSteering triggers immediate stream cut (`step_cut`) and 1s foreground tool grace preemption
@@ -548,7 +742,7 @@ func (e *Engine) startBootstrapTurn(ctx context.Context, sessionID, turnID, hidd
 	e.runTurnFromIteration(ctx, sessionID, turnID, 0)
 }
 
-func (e *Engine) resumeCheckpoint(ctx context.Context, cp session.TurnCheckpoint, resolveGated func(session.SessionMeta) session.ContentBlock) {
+func (e *Engine) resumeCheckpoint(ctx context.Context, cp session.TurnCheckpoint, resolveGated func(*scenario.Profile, session.SessionMeta) (session.ContentBlock, bool)) {
 	bg := context.Background()
 	rt := e.getRuntime(cp.SessionID)
 	rt.mu.Lock()
@@ -565,22 +759,28 @@ func (e *Engine) resumeCheckpoint(ctx context.Context, cp session.TurnCheckpoint
 		e.finishTurn(cp.SessionID, cp.TurnID, session.TurnFailed, err)
 		return
 	}
+	prof, err := e.beginProfile(bg, meta, cp.TurnID)
+	if err != nil {
+		e.finishTurn(cp.SessionID, cp.TurnID, session.TurnFailed, err)
+		return
+	}
 
+	gated, suspended := resolveGated(prof, meta)
+	if suspended {
+		e.parkRuntime(cp.SessionID)
+		return
+	}
 	results := append([]session.ContentBlock(nil), cp.CompletedResults...)
-	results = append(results, resolveGated(meta))
+	results = append(results, gated)
 	if ctx.Err() != nil {
 		e.finishTurn(cp.SessionID, cp.TurnID, session.TurnCancelled, nil)
 		return
 	}
 
-	var remCalls []llm.ToolCall
-	for _, rc := range cp.RemainingCalls {
-		remCalls = append(remCalls, llm.ToolCall{ID: rc.ID, Name: rc.Name, Arguments: rc.Arguments})
-	}
-	if len(remCalls) > 0 {
+	if remCalls := pendingCalls(cp.RemainingCalls); len(remCalls) > 0 {
 		var lastSig string
 		repeatCount := 0
-		moreRes, suspended, cancelled := e.executeToolBatch(ctx, meta, cp.TurnID, cp.Iteration, results, remCalls, &lastSig, &repeatCount)
+		moreRes, suspended, cancelled := e.executeToolBatch(ctx, prof, meta, cp.TurnID, cp.Iteration, results, remCalls, &lastSig, &repeatCount)
 		if suspended {
 			e.parkRuntime(cp.SessionID)
 			return
@@ -601,7 +801,40 @@ func (e *Engine) resumeCheckpoint(ctx context.Context, cp session.TurnCheckpoint
 		Blocks:    results,
 	})
 
+	if e.concludeIfRequested(cp.SessionID, cp.TurnID) {
+		return
+	}
 	e.runTurnFromIteration(ctx, cp.SessionID, cp.TurnID, cp.Iteration+1)
+}
+
+func pendingCalls(calls []session.PendingToolCall) []llm.ToolCall {
+	var out []llm.ToolCall
+	for _, rc := range calls {
+		out = append(out, llm.ToolCall{ID: rc.ID, Name: rc.Name, Arguments: rc.Arguments})
+	}
+	return out
+}
+
+// concludeIfRequested completes the turn when a tool asked to end it (EndTurn)
+// and reports whether it did.
+func (e *Engine) concludeIfRequested(sessionID, turnID string) bool {
+	rt := e.getRuntime(sessionID)
+	rt.mu.Lock()
+	conclude, quiet := rt.concludeTurn, rt.quietTurn
+	rt.mu.Unlock()
+	if !conclude {
+		return false
+	}
+	bg := context.Background()
+	if e.finishTurn(sessionID, turnID, session.TurnCompleted, nil) {
+		doneEvt, _ := e.store.AppendEvent(bg, sessionID, turnID, "turn_completed", map[string]any{
+			"text":       "",
+			"handed_off": true,
+			"quiet":      quiet,
+		})
+		e.turnEnded(bg, sessionID, turnID, session.TurnCompleted, doneEvt.Seq, quiet)
+	}
+	return true
 }
 
 func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID string, startIter int) {
@@ -614,10 +847,15 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 		return
 	}
 
-	hooks := e.getBotHooks()
-	if hooks != nil && meta.RunnerID != "" {
-		if werr := hooks.EnsureRunnerAwake(ctx, sessionID, turnID, meta.RunnerID); werr != nil {
-			e.finishTurn(sessionID, turnID, session.TurnFailed, werr)
+	prof, err := e.turnProfile(bg, meta, turnID)
+	if err != nil {
+		e.finishTurn(sessionID, turnID, session.TurnFailed, err)
+		return
+	}
+	ref := e.sessionRef(meta)
+	if prof.Lifecycle != nil {
+		if berr := prof.Lifecycle.BeforeTurn(ctx, scenario.TurnInfo{Session: ref, TurnID: turnID}); berr != nil {
+			e.finishTurn(sessionID, turnID, session.TurnFailed, berr)
 			return
 		}
 	}
@@ -678,83 +916,40 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 		}
 		chain = MaskStaleObservations(chain, 0, 0)
 
-		var botProf BotRuntimeProfile
-		var isBotSession bool
-		if hooks != nil {
-			botProf, isBotSession = hooks.ResolveSessionBot(bg, sessionID)
-		}
-		// Office scenario swaps in office prompt/tools/compaction; SWE bots and plain
-		// sessions keep the CLI-parity coding stack.
-		officeScenario := isBotSession && botProf.EffectiveScenario() == ScenarioOffice
-
-		// Periodic `<system-reminder>` task-tracking nudge applies only to coding sessions,
-		// not daily-office Bot conversations.
-		if !officeScenario && prompt.ShouldInjectTaskReminder(chain, true) {
-			todos, _ := e.store.GetTodos(bg, sessionID)
-			chain = append(chain, session.Entry{
-				SessionID: sessionID,
-				Role:      session.RoleUser,
-				Blocks:    []session.ContentBlock{{Type: "text", Text: prompt.BuildTaskReminderMessage(todos)}},
-			})
-		}
-
-		var toolSpecs []llm.ToolSpec
-		if officeScenario {
-			explicitAllow := make(map[string]bool, len(botProf.ToolsAllowlist))
-			for _, name := range botProf.ToolsAllowlist {
-				explicitAllow[strings.TrimSpace(name)] = true
+		if len(prof.Reminders) > 0 {
+			rc := scenario.ReminderContext{
+				Chain: chain,
+				Todos: func() []session.TodoItem {
+					todos, _ := e.store.GetTodos(bg, sessionID)
+					return todos
+				},
 			}
-			toolSpecs = llm.OfficeBotToolSpecs(explicitAllow)
-		} else {
-			toolSpecs = llm.CLIParityToolSpecs(nil)
-		}
-		if e.cfg.WebSearch != nil && e.cfg.WebSearch.Enabled() {
-			toolSpecs = append(toolSpecs, e.cfg.WebSearch.ToolSpec(time.Now()))
-		}
-		var mcpInstructions string
-		if e.cfg.MCP != nil {
-			toolSpecs = append(toolSpecs, e.cfg.MCP.ToolSpecs()...)
-			mcpInstructions = e.cfg.MCP.InstructionsSection()
-		}
-		if isBotSession {
-			toolSpecs = append(toolSpecs, BotIntrinsicToolSpecs()...)
-			if hooks != nil {
-				toolSpecs = append(
-					toolSpecs,
-					hooks.ResolveBotCloudTools(ctx, tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}, meta.RunnerID, botProf)...,
-				)
+			for _, r := range prof.Reminders {
+				if r.Check == nil {
+					continue
+				}
+				if msg, ok := r.Check(rc); ok {
+					chain = append(chain, session.Entry{
+						SessionID: sessionID,
+						Role:      session.RoleUser,
+						Blocks:    []session.ContentBlock{{Type: "text", Text: msg}},
+					})
+				}
 			}
-			toolSpecs = FilterSpecsByBotProfile(toolSpecs, botProf)
 		}
-		toolSpecs = e.filterSpecsByRunner(bg, meta.RunnerID, toolSpecs)
+
+		toolSpecs, mcpInstructions := e.turnToolSpecs(bg, prof, meta)
 		enabledMap := make(map[string]bool, len(toolSpecs))
 		for _, ts := range toolSpecs {
 			enabledMap[ts.Name] = true
 		}
-		appendSys := meta.SystemPrompt
-		if isBotSession && botProf.PromptSection != "" {
-			appendSys = strings.TrimSpace(appendSys + "\n" + botProf.PromptSection)
-		}
-		promptOpts := prompt.SystemPromptOptions{
-			EnabledTools:       enabledMap,
+		sysPrompt := prof.SystemPrompt(scenario.PromptContext{
 			Snapshot:           snap,
+			EnabledTools:       enabledMap,
 			MCPInstructions:    mcpInstructions,
-			AppendSystemPrompt: appendSys,
-			PermissionMode:     meta.PermissionMode,
-		}
-		var sysPrompt string
-		if officeScenario {
-			sysPrompt = prompt.BuildOfficeBotSystemPrompt(promptOpts)
-		} else {
-			sysPrompt = prompt.BuildCliParitySystemPrompt(promptOpts)
-		}
-
-		if isBotSession && hooks != nil {
-			if berr := hooks.CheckBotDailyBudget(bg, sessionID); berr != nil {
-				e.finishTurn(sessionID, turnID, session.TurnFailed, berr)
-				return
-			}
-		}
+			AppendSystemPrompt: meta.SystemPrompt,
+			Plan:               meta.PermissionMode == protocol.PermissionModePlan,
+		})
 
 		streamCtx, cancelStream := context.WithCancel(ctx)
 		rt.mu.Lock()
@@ -828,8 +1023,8 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 			tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID},
 			streamRes.Usage.InputTokens+streamRes.Usage.OutputTokens,
 		)
-		if isBotSession && hooks != nil {
-			hooks.RecordBotUsage(bg, sessionID, activeModel, streamRes.Usage)
+		if prof.Lifecycle != nil {
+			prof.Lifecycle.OnUsage(bg, scenario.UsageInfo{Session: ref, TurnID: turnID, Model: activeModel, Purpose: scenario.PurposeMain, Usage: streamRes.Usage})
 		}
 
 		var assistantBlocks []session.ContentBlock
@@ -880,7 +1075,7 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 
 		if len(streamRes.ToolCalls) == 0 {
 			if (streamRes.Usage.InputTokens >= e.cfg.AutoCompactTokenCap || estimateEntriesTokens(chain) >= e.cfg.AutoCompactTokenCap) && !e.isCompactStopped(turnID) {
-				e.runLLMAutoCompact(ctx, meta, turnID, sysPrompt, streamRes.Usage.InputTokens, isBotSession, officeScenario)
+				e.runLLMAutoCompact(ctx, prof, meta, turnID, sysPrompt, streamRes.Usage.InputTokens)
 			}
 			if !e.finishTurn(sessionID, turnID, session.TurnCompleted, nil) {
 				return
@@ -907,13 +1102,11 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 				"usage": streamRes.Usage,
 				"quiet": isQuiet,
 			})
-			if hooks != nil {
-				hooks.MarkBotTurnFinished(bg, sessionID, doneEvt.Seq, isQuiet)
-			}
+			e.turnEnded(bg, sessionID, turnID, session.TurnCompleted, doneEvt.Seq, isQuiet)
 			return
 		}
 
-		toolResults, suspended, cancelled := e.executeToolBatch(ctx, meta, turnID, iter, nil, streamRes.ToolCalls, &lastSig, &repeatCount)
+		toolResults, suspended, cancelled := e.executeToolBatch(ctx, prof, meta, turnID, iter, nil, streamRes.ToolCalls, &lastSig, &repeatCount)
 		if suspended {
 			// Worker exits cleanly with ZERO blocked goroutines! Checkpoint is safely stored in SQL.
 			e.parkRuntime(sessionID)
@@ -944,21 +1137,7 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 			Blocks:    toolResults,
 		})
 
-		rt.mu.Lock()
-		shouldConclude := rt.concludeTurn
-		isQuietNow := rt.quietTurn
-		rt.mu.Unlock()
-		if shouldConclude {
-			if e.finishTurn(sessionID, turnID, session.TurnCompleted, nil) {
-				doneEvt, _ := e.store.AppendEvent(bg, sessionID, turnID, "turn_completed", map[string]any{
-					"text":       "",
-					"handed_off": true,
-					"quiet":      isQuietNow,
-				})
-				if hooks != nil {
-					hooks.MarkBotTurnFinished(bg, sessionID, doneEvt.Seq, isQuietNow)
-				}
-			}
+		if e.concludeIfRequested(sessionID, turnID) {
 			return
 		}
 
@@ -973,7 +1152,7 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 
 		estAfterStep := estimateEntriesTokens(chain) + estimateBlocksTokens(assistantBlocks) + estimateBlocksTokens(toolResults)
 		if (streamRes.Usage.InputTokens >= e.cfg.AutoCompactTokenCap || estAfterStep >= e.cfg.AutoCompactTokenCap) && !e.isCompactStopped(turnID) {
-			e.runLLMAutoCompact(ctx, meta, turnID, sysPrompt, streamRes.Usage.InputTokens, isBotSession, officeScenario)
+			e.runLLMAutoCompact(ctx, prof, meta, turnID, sysPrompt, streamRes.Usage.InputTokens)
 		}
 	}
 
@@ -1026,7 +1205,7 @@ func (e *Engine) recordCompactOutcome(sessionID, turnID string, succeeded bool) 
 // runLLMAutoCompact invokes the LLM with VCoder's verbatim `NO_TOOLS_PREAMBLE + BASE_COMPACT_PROMPT`,
 // strips `<analysis>` via `FormatCompactSummary`, and writes a `compact_boundary` entry.
 // Tracks consecutive failures per Turn (`VBOT-5`): trips circuit breaker and emits `compact_stopped` on 3rd consecutive failure; resets counter on success.
-func (e *Engine) runLLMAutoCompact(ctx context.Context, meta session.SessionMeta, turnID, sysPrompt string, inputTokens int, isBotSession, officeScenario bool) {
+func (e *Engine) runLLMAutoCompact(ctx context.Context, prof *scenario.Profile, meta session.SessionMeta, turnID, sysPrompt string, inputTokens int) {
 	if e.isCompactStopped(turnID) {
 		return
 	}
@@ -1036,9 +1215,9 @@ func (e *Engine) runLLMAutoCompact(ctx context.Context, meta session.SessionMeta
 		e.recordCompactOutcome(meta.SessionID, turnID, false)
 		return
 	}
-	compactInstruction := prompt.GetCompactPrompt("")
-	if officeScenario {
-		compactInstruction = prompt.GetOfficeCompactPrompt("")
+	compactInstruction := prof.CompactPrompt
+	if strings.TrimSpace(compactInstruction) == "" {
+		compactInstruction = prompt.GetCompactPrompt("")
 	}
 	compactMessages := append([]session.Entry(nil), chain...)
 	compactMessages = append(compactMessages, session.Entry{
@@ -1062,10 +1241,8 @@ func (e *Engine) runLLMAutoCompact(ctx context.Context, meta session.SessionMeta
 				sumRes.Usage.InputTokens+sumRes.Usage.OutputTokens,
 			)
 		}
-		if isBotSession {
-			if hooks := e.getBotHooks(); hooks != nil {
-				hooks.RecordBotUsage(bg, meta.SessionID, activeModel, sumRes.Usage)
-			}
+		if prof.Lifecycle != nil {
+			prof.Lifecycle.OnUsage(bg, scenario.UsageInfo{Session: e.sessionRef(meta), TurnID: turnID, Model: activeModel, Purpose: scenario.PurposeCompact, Usage: sumRes.Usage})
 		}
 	}
 
@@ -1095,8 +1272,35 @@ func (e *Engine) runLLMAutoCompact(ctx context.Context, meta session.SessionMeta
 	})
 }
 
+// turnToolSpecs are the tool specs offered to the model this iteration: the
+// profile's tools the target runners support, then the global MCP tools the
+// profile does not already offer under the same name.
+func (e *Engine) turnToolSpecs(ctx context.Context, prof *scenario.Profile, meta session.SessionMeta) ([]llm.ToolSpec, string) {
+	specs := toolSpecs(e.offeredTools(ctx, prof.Tools, meta.RunnerID, prof.Device))
+	var mcpInstructions string
+	if e.cfg.MCP != nil {
+		for _, s := range e.cfg.MCP.ToolSpecs() {
+			if _, dup := prof.Tool(s.Name); !dup {
+				specs = append(specs, s)
+			}
+		}
+		mcpInstructions = e.cfg.MCP.InstructionsSection()
+	}
+	return specs, mcpInstructions
+}
+
+// batchKey is what decides whether a call may run in a parallel batch: the
+// operation of a catalogue tool, the name of anything else.
+func batchKey(prof *scenario.Profile, tc llm.ToolCall) string {
+	if t, ok := lookupTool(prof.Tools, tc.Name); ok && t.Op != "" {
+		return t.Op
+	}
+	return tc.Name
+}
+
 func (e *Engine) executeToolBatch(
 	ctx context.Context,
+	prof *scenario.Profile,
 	meta session.SessionMeta,
 	turnID string,
 	iter int,
@@ -1109,12 +1313,13 @@ func (e *Engine) executeToolBatch(
 
 	allParallelSafe := len(calls) > 1
 	for _, c := range calls {
-		if !policy.IsReadOnlyTool(c.Name) && c.Name != "Agent" {
+		key := batchKey(prof, c)
+		if !policy.IsReadOnlyTool(key) && key != opAgentSpawn {
 			allParallelSafe = false
 			break
 		}
-		if meta.PermissionMode == protocol.PermissionModePlan && c.Name == "Agent" {
-			if e.policy.Evaluate(meta.SessionID, meta.PermissionMode, c.Name, c.Arguments).Verdict != policy.VerdictAllow {
+		if meta.PermissionMode == protocol.PermissionModePlan && key == opAgentSpawn {
+			if e.policy.Evaluate(meta.SessionID, meta.PermissionMode, opAgentSpawn, c.Arguments).Verdict != policy.VerdictAllow {
 				allParallelSafe = false
 				break
 			}
@@ -1128,7 +1333,7 @@ func (e *Engine) executeToolBatch(
 			wg.Add(1)
 			go func(idx int, tc llm.ToolCall) {
 				defer wg.Done()
-				block, _ := e.runOrCheckpointSingleTool(ctx, meta, turnID, iter, nil, tc, nil)
+				block, _ := e.runOrCheckpointSingleTool(ctx, prof, meta, turnID, iter, nil, tc, nil)
 				batchOut[idx] = block
 			}(i, call)
 		}
@@ -1158,7 +1363,7 @@ func (e *Engine) executeToolBatch(
 			continue
 		}
 
-		block, didSuspend := e.runOrCheckpointSingleTool(ctx, meta, turnID, iter, results, tc, calls[i+1:])
+		block, didSuspend := e.runOrCheckpointSingleTool(ctx, prof, meta, turnID, iter, results, tc, calls[i+1:])
 		if didSuspend {
 			return results, true, false
 		}
@@ -1170,8 +1375,14 @@ func (e *Engine) executeToolBatch(
 	return results, false, false
 }
 
+// runOrCheckpointSingleTool routes one model call by the profile tool it names:
+// a service tool goes to its Handler, an engine operation runs here, and a runner
+// operation is gated by policy and then sent to the runner its Target names.
+// Calls to global MCP tools go to the MCP manager. It returns true when the turn
+// was parked on a checkpoint.
 func (e *Engine) runOrCheckpointSingleTool(
 	ctx context.Context,
+	prof *scenario.Profile,
 	meta session.SessionMeta,
 	turnID string,
 	iter int,
@@ -1180,10 +1391,10 @@ func (e *Engine) runOrCheckpointSingleTool(
 	remaining []llm.ToolCall,
 ) (session.ContentBlock, bool) {
 	bg := context.Background()
-	callID := tc.ID
-	if callID == "" {
-		callID = "call_" + uuid.NewString()
+	if tc.ID == "" {
+		tc.ID = "call_" + uuid.NewString()
 	}
+	callID := tc.ID
 
 	// 0. Run matching PreToolUse Command Hooks on the Runner (`hooks/commandExecutor.ts` parity)
 	if hookSender, ok := e.runners.(ecosystem.HookRunner); ok && e.cfg.Hooks != nil && meta.RunnerID != "" {
@@ -1215,232 +1426,25 @@ func (e *Engine) runOrCheckpointSingleTool(
 		}
 	}
 
-	hooks := e.getBotHooks()
-	var botProf BotRuntimeProfile
-	var isBotSession bool
-	if hooks != nil {
-		botProf, isBotSession = hooks.ResolveSessionBot(bg, meta.SessionID)
-		if isBotSession && !IsToolPermittedForBot(tc.Name, botProf) {
-			return errBlock(callID, fmt.Sprintf("Tool %q is outside this Bot's role allowlist.", tc.Name)), false
+	tool, ok := lookupTool(prof.Tools, tc.Name)
+	if !ok {
+		if srvName, mcpTool, isMcp := ecosystem.ParseMcpToolName(tc.Name); isMcp {
+			return e.runGlobalMCPTool(ctx, meta, callID, srvName, mcpTool, tc.Arguments), false
 		}
+		return errBlock(callID, fmt.Sprintf("Tool %q is not available in this session.", tc.Name)), false
+	}
+	if tool.Handler != nil {
+		return e.runServiceTool(ctx, prof, meta, turnID, iter, completedSoFar, tool, tc, remaining)
 	}
 
-	// 0b. Handle Bot-granted Cloud App MCP & Git Forge tools (`pr_fetch`, `pr_comment`, `swe_propose_pr`, `mcp__*`)
-	if isBotSession && hooks != nil {
-		caller := tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}
-		handled, baseVerdict, baseReason, outboundPreview, prepErr := hooks.PrepareBotCloudTool(
-			ctx, caller, meta.SessionID, turnID, meta.RunnerID, botProf, tc.Name, tc.Arguments,
-		)
-		if handled {
-			if prepErr != nil {
-				return errBlock(callID, prepErr.Error()), false
-			}
-			if meta.PermissionMode == protocol.PermissionModePlan && !policy.IsReadOnlyTool(tc.Name) {
-				return errBlock(callID, "mutating cloud/MCP tool execution is disabled in Plan Mode"), false
-			}
-			rt := e.getRuntime(meta.SessionID)
-			rt.mu.Lock()
-			isTainted := rt.taintedTurn
-			rt.mu.Unlock()
-
-			eval := ApplyBotApprovalOverlay(policy.Evaluation{
-				Verdict: baseVerdict,
-				Reason:  baseReason,
-				RuleKey: "cloud:" + tc.Name,
-			}, botProf, tc.Name, tc.Arguments, isTainted)
-
-			switch eval.Verdict {
-			case policy.VerdictDeny:
-				_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "tool_denied", map[string]any{
-					"tool_call_id": callID,
-					"tool_name":    tc.Name,
-					"reason":       eval.Reason,
-				})
-				return errBlock(callID, "Permission denied: "+eval.Reason), false
-
-			case policy.VerdictAsk:
-				if tc.Name == ToolSendMessage {
-					gateID := "dlg_" + uuid.NewString()
-					tc.ID = callID
-					var rawOutbound json.RawMessage
-					if outboundPreview != nil {
-						rawOutbound, _ = json.Marshal(outboundPreview)
-					}
-					cp := e.buildCheckpoint(gateID, "delegation", meta, turnID, iter, "", eval.Reason, rawOutbound, completedSoFar, tc, remaining)
-					if err := e.store.SaveCheckpoint(bg, cp); err != nil {
-						return errBlock(callID, "failed to persist delegation checkpoint: "+err.Error()), false
-					}
-					go func() {
-						authBg := tenant.WithPrincipal(bg, caller)
-						if derr := hooks.DispatchCheckpointedDelegation(authBg, caller, meta.SessionID, turnID, gateID, botProf, tc.Arguments); derr != nil {
-							_ = e.ResumeDelegation(authBg, gateID, meta.SessionID, derr.Error(), true)
-						}
-					}()
-					return session.ContentBlock{}, true
-				}
-
-				approvalID := "appr_" + uuid.NewString()
-				gateKind := "approval"
-				if tc.Name == ToolRequestTakeover {
-					approvalID = "take_" + uuid.NewString()
-					gateKind = "takeover"
-				}
-				tc.ID = callID
-				effectivePreview := outboundPreview
-				if isTainted {
-					effectivePreview = attachTaintPreview(outboundPreview)
-				}
-				var rawOutbound json.RawMessage
-				if effectivePreview != nil {
-					rawOutbound, _ = json.Marshal(effectivePreview)
-				}
-				cp := e.buildCheckpoint(approvalID, gateKind, meta, turnID, iter, eval.RuleKey, eval.Reason, rawOutbound, completedSoFar, tc, remaining)
-				if err := e.store.SaveCheckpoint(bg, cp); err != nil {
-					return errBlock(callID, "failed to persist approval checkpoint: "+err.Error()), false
-				}
-				evtPayload := map[string]any{
-					"approval_id":  approvalID,
-					"gate_kind":    gateKind,
-					"tool_call_id": callID,
-					"tool_name":    tc.Name,
-					"reason":       eval.Reason,
-					"arguments":    tc.Arguments,
-					"tainted":      isTainted,
-				}
-				if effectivePreview != nil {
-					evtPayload["outbound_request"] = effectivePreview
-				}
-				_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "approval_requested", evtPayload)
-				hooks.OnGateCreated(bg, caller, meta.SessionID, approvalID, gateKind, botProf.Name, tc.Name, eval.Reason, tc.Arguments)
-				return session.ContentBlock{}, true
-			}
-
-			tc.ID = callID
-			return e.executeBotCloudToolTracked(ctx, hooks, caller, meta, turnID, botProf, tc), false
-		}
-	}
-
-	// 0b-fallback. Route global Cloud MCP tool invocations (`mcp__<server>__<tool>`) when not managed by per-Bot AppStore
-	if srvName, mcpTool, isMcp := ecosystem.ParseMcpToolName(tc.Name); isMcp {
-		if e.cfg.MCP == nil {
-			return errBlock(callID, "MCP manager is not configured"), false
-		}
-		if meta.PermissionMode == protocol.PermissionModePlan {
-			return errBlock(callID, "MCP tool execution disabled in Plan Mode"), false
-		}
-		out, isErr, err := e.cfg.MCP.CallTool(ctx, srvName, mcpTool, tc.Arguments)
-		if err != nil {
-			return errBlock(callID, err.Error()), false
-		}
-		return session.ContentBlock{
-			Type:       "tool_result",
-			ToolCallID: callID,
-			Content:    applyToolResultBudget(out, e.cfg.MaxToolResultChars),
-			IsError:    isErr,
-		}, false
-	}
-
-	// 0c. Handle persistent Bot intrinsic tools (`memory_save`, `memory_forget`, `memory_list`, `memory_recall`, `wait_for`, `no_update`)
-	if isBotSession && hooks != nil {
-		caller := tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}
-		switch tc.Name {
-		case ToolMemorySave, ToolMemoryForget, ToolMemoryList, ToolMemoryRecall:
-			if scopedHooks, ok := hooks.(ScopedMemoryHooks); ok {
-				out, err := scopedHooks.ExecuteScopedMemoryTool(ctx, caller, meta.SessionID, turnID, botProf, tc.Name, tc.Arguments)
-				if err != nil {
-					return errBlock(callID, err.Error()), false
-				}
-				return session.ContentBlock{
-					Type:       "tool_result",
-					ToolCallID: callID,
-					Content:    out,
-				}, false
-			}
-			if tc.Name == ToolMemorySave {
-				var p struct {
-					Content string `json:"content"`
-				}
-				if err := json.Unmarshal(tc.Arguments, &p); err != nil {
-					return errBlock(callID, "invalid memory_save arguments: "+err.Error()), false
-				}
-				memID, err := hooks.SaveMemory(ctx, caller, botProf.BotID, p.Content)
-				if err != nil {
-					return errBlock(callID, err.Error()), false
-				}
-				return session.ContentBlock{
-					Type:       "tool_result",
-					ToolCallID: callID,
-					Content:    fmt.Sprintf("Saved to long-term memory (%s).", memID),
-				}, false
-			}
-			if tc.Name == ToolMemoryForget {
-				var p struct {
-					MemoryID string `json:"memory_id"`
-					ID       string `json:"id"`
-				}
-				if err := json.Unmarshal(tc.Arguments, &p); err != nil {
-					return errBlock(callID, "invalid memory_forget arguments: "+err.Error()), false
-				}
-				mid := strings.TrimSpace(p.MemoryID)
-				if mid == "" {
-					mid = strings.TrimSpace(p.ID)
-				}
-				if err := hooks.ForgetMemory(ctx, caller, botProf.BotID, mid); err != nil {
-					return errBlock(callID, err.Error()), false
-				}
-				return session.ContentBlock{
-					Type:       "tool_result",
-					ToolCallID: callID,
-					Content:    fmt.Sprintf("Forgot memory %s.", mid),
-				}, false
-			}
-			return errBlock(callID, tc.Name+" is unavailable"), false
-
-		case ToolWaitFor:
-			var p struct {
-				Event     string `json:"event"`
-				ProcessID string `json:"process_id"`
-				Minutes   int    `json:"minutes"`
-				Note      string `json:"note"`
-			}
-			if err := json.Unmarshal(tc.Arguments, &p); err != nil {
-				return errBlock(callID, "invalid wait_for arguments: "+err.Error()), false
-			}
-			rt := e.getRuntime(meta.SessionID)
-			rt.mu.Lock()
-			originPrompt := rt.originPrompt
-			rt.mu.Unlock()
-			wakeID, err := hooks.RegisterWakeup(ctx, meta.SessionID, p.Event, p.ProcessID, p.Minutes, p.Note, originPrompt)
-			if err != nil {
-				return errBlock(callID, err.Error()), false
-			}
-			return session.ContentBlock{
-				Type:       "tool_result",
-				ToolCallID: callID,
-				Content:    fmt.Sprintf("Wakeup %s registered (%s, %d min). Conclude your current response now; you will be woken up automatically.", wakeID, p.Event, p.Minutes),
-			}, false
-
-		case ToolNoUpdate:
-			rt := e.getRuntime(meta.SessionID)
-			rt.mu.Lock()
-			rt.quietTurn = true
-			rt.mu.Unlock()
-			return session.ContentBlock{
-				Type:       "tool_result",
-				ToolCallID: callID,
-				Content:    "Marked current turn as quiet (no_update); unread badge will stay suppressed.",
-			}, false
-		}
-	}
-
-	// 1. Handle Cloud-native interactive/orchestration tools (`TodoWrite`, `EnterPlanMode`, `AskUserQuestion`, `Agent`)
-	switch tc.Name {
-	case "TodoWrite":
+	op := tool.Op
+	switch op {
+	case opTodoWrite:
 		var p struct {
 			Todos []session.TodoItem `json:"todos"`
 		}
 		if err := json.Unmarshal(tc.Arguments, &p); err != nil {
-			return errBlock(callID, "invalid TodoWrite arguments: "+err.Error()), false
+			return errBlock(callID, "invalid "+tc.Name+" arguments: "+err.Error()), false
 		}
 		_ = e.store.SetTodos(bg, meta.SessionID, p.Todos)
 		_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "todos_updated", map[string]any{"todos": p.Todos})
@@ -1450,7 +1454,7 @@ func (e *Engine) runOrCheckpointSingleTool(
 			Content:    fmt.Sprintf("Todos have been modified successfully (%d items).", len(p.Todos)),
 		}, false
 
-	case "EnterPlanMode":
+	case opPlanEnter:
 		_ = e.store.UpdatePermissionMode(bg, meta.SessionID, protocol.PermissionModePlan)
 		_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "permission_mode_changed", map[string]any{"mode": protocol.PermissionModePlan})
 		return session.ContentBlock{
@@ -1459,10 +1463,9 @@ func (e *Engine) runOrCheckpointSingleTool(
 			Content:    "Entered read-only Plan Mode. Explore the codebase, clarify questions if needed, and call ExitPlanMode when your plan is ready.",
 		}, false
 
-	case "AskUserQuestion":
-		questionID := "q_" + uuid.NewString()
-		tc.ID = callID
-		cp := e.buildCheckpoint(questionID, "question", meta, turnID, iter, "", "", nil, completedSoFar, tc, remaining)
+	case opUserAsk:
+		questionID := gateIDFor(gateQuestion)
+		cp := e.buildCheckpoint(questionID, gateQuestion, meta, turnID, iter, "", "", nil, completedSoFar, tc, remaining)
 		if err := e.store.SaveCheckpoint(bg, cp); err != nil {
 			return errBlock(callID, "failed to save question checkpoint: "+err.Error()), false
 		}
@@ -1471,48 +1474,39 @@ func (e *Engine) runOrCheckpointSingleTool(
 			"tool_call_id": callID,
 			"arguments":    tc.Arguments,
 		})
-		if isBotSession && hooks != nil {
-			hooks.OnGateCreated(bg, tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}, meta.SessionID, questionID, "question", botProf.Name, "AskUserQuestion", "需要你回答确认问题", tc.Arguments)
-		}
+		e.notifyGate(prof, meta, turnID, questionID, gateQuestion, tc, "", cp.Tainted)
 		return session.ContentBlock{}, true
 
-	case "Agent":
-		eval := e.policy.Evaluate(meta.SessionID, meta.PermissionMode, tc.Name, tc.Arguments)
+	case opAgentSpawn:
+		eval := e.policy.Evaluate(meta.SessionID, meta.PermissionMode, op, tc.Arguments)
 		if eval.Verdict == policy.VerdictDeny {
 			return errBlock(callID, "Permission denied: "+eval.Reason), false
 		}
-		report := e.runSubagentSync(ctx, meta, turnID, callID, tc.Arguments)
-		return report, false
+		return e.runSubagentSync(ctx, prof, meta, turnID, callID, tc.Arguments), false
 	}
 
-	// 1b. Validate WebSearch locally before prompting user or touching network (`webTools.ts` parity)
-	var webSearchPreview *ecosystem.OutboundSearchPreview
-	if tc.Name == "WebSearch" {
+	// Validate a web search locally before prompting the user or touching the network.
+	var preview any
+	if op == opWebSearch {
 		if e.cfg.WebSearch == nil || !e.cfg.WebSearch.Enabled() {
 			return errBlock(callID, "WebSearch is unavailable: no trusted search backend is configured."), false
 		}
-		preview, _, err := e.cfg.WebSearch.ValidateAndPreview(tc.Arguments)
+		p, _, err := e.cfg.WebSearch.ValidateAndPreview(tc.Arguments)
 		if err != nil {
 			return errBlock(callID, err.Error()), false
 		}
-		webSearchPreview = &preview
+		preview = &p
 	}
 
-	// 2. Policy & durable session-rule check
-	rt := e.getRuntime(meta.SessionID)
-	rt.mu.Lock()
-	isTainted := rt.taintedTurn
-	rt.mu.Unlock()
-
-	eval := e.policy.Evaluate(meta.SessionID, meta.PermissionMode, tc.Name, tc.Arguments)
+	// Policy, durable session rules, then the profile's rules.
+	isTainted := e.isTainted(meta.SessionID)
+	eval := e.policy.Evaluate(meta.SessionID, meta.PermissionMode, op, tc.Arguments)
 	if !isTainted && eval.Verdict == policy.VerdictAsk && eval.RuleKey != "" {
 		if allowed, _ := e.store.HasSessionRule(bg, meta.SessionID, eval.RuleKey); allowed {
 			eval.Verdict = policy.VerdictAllow
 		}
 	}
-	if isBotSession {
-		eval = ApplyBotApprovalOverlay(eval, botProf, tc.Name, tc.Arguments, isTainted)
-	}
+	eval = applyRules(eval, prof.Rules, tc.Name, tc.Arguments, isTainted, policy.IsReadOnlyTool(op))
 
 	switch eval.Verdict {
 	case policy.VerdictDeny:
@@ -1522,72 +1516,125 @@ func (e *Engine) runOrCheckpointSingleTool(
 			"reason":       eval.Reason,
 		})
 		return errBlock(callID, "Permission denied: "+eval.Reason), false
-
 	case policy.VerdictAsk:
-		approvalID := "appr_" + uuid.NewString()
-		tc.ID = callID
-		var previewAny any
-		if webSearchPreview != nil {
-			previewAny = webSearchPreview
-		}
-		if isTainted {
-			previewAny = attachTaintPreview(previewAny)
-		}
-		var rawOutbound json.RawMessage
-		if previewAny != nil {
-			rawOutbound, _ = json.Marshal(previewAny)
-		}
-		cp := e.buildCheckpoint(approvalID, "approval", meta, turnID, iter, eval.RuleKey, eval.Reason, rawOutbound, completedSoFar, tc, remaining)
-		if err := e.store.SaveCheckpoint(bg, cp); err != nil {
-			return errBlock(callID, "failed to persist approval checkpoint: "+err.Error()), false
-		}
-		evtPayload := map[string]any{
-			"approval_id":  approvalID,
-			"tool_call_id": callID,
-			"tool_name":    tc.Name,
-			"reason":       eval.Reason,
-			"arguments":    tc.Arguments,
-			"tainted":      isTainted,
-		}
-		if previewAny != nil {
-			evtPayload["outbound_request"] = previewAny
-		}
-		_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "approval_requested", evtPayload)
-		if isBotSession && hooks != nil {
-			hooks.OnGateCreated(bg, tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}, meta.SessionID, approvalID, "approval", botProf.Name, tc.Name, eval.Reason, tc.Arguments)
-		}
-		return session.ContentBlock{}, true
+		return e.openGate(prof, meta, turnID, iter, gateApproval, eval.RuleKey, eval.Reason, preview, completedSoFar, tc, remaining)
 	}
-
-	if tc.Name == "ExitPlanMode" {
-		_ = e.store.UpdatePermissionMode(bg, meta.SessionID, protocol.PermissionModeDefault)
-		return session.ContentBlock{
-			Type:       "tool_result",
-			ToolCallID: callID,
-			Content:    "Exited Plan Mode.",
-		}, false
-	}
-	if tc.Name == "WebSearch" {
-		return e.executeApprovedWebSearch(ctx, meta, turnID, tc), false
-	}
-
-	return e.dispatchApprovedRunnerTool(ctx, meta, turnID, tc), false
+	return e.executeOp(ctx, prof, meta, turnID, tool, tc, false), false
 }
 
-func (e *Engine) executeBotCloudToolTracked(
+// applyRules lays a profile's approval rules over the policy verdict of a
+// catalogue operation: a require rule asks, an allow rule waives a confirmation
+// outside tainted turns, and ConfirmWhenTainted asks for anything not read-only
+// in a tainted turn.
+func applyRules(eval policy.Evaluation, r scenario.Rules, name string, args json.RawMessage, tainted, readOnly bool) policy.Evaluation {
+	if eval.Verdict == policy.VerdictDeny {
+		return eval
+	}
+	haystack := name + " " + string(args)
+	if pat, ok := r.Requires(haystack); ok {
+		return policy.Evaluation{
+			Verdict: policy.VerdictAsk,
+			Reason:  "Matched role approval rule: " + pat,
+			RuleKey: eval.RuleKey,
+		}
+	}
+	if !tainted && eval.Verdict == policy.VerdictAsk {
+		if _, ok := r.Allows(haystack); ok {
+			eval.Verdict = policy.VerdictAllow
+			return eval
+		}
+	}
+	if tainted && r.ConfirmWhenTainted && !readOnly && eval.Verdict == policy.VerdictAllow {
+		return policy.Evaluation{
+			Verdict: policy.VerdictAsk,
+			Reason:  "Turn ingested external untrusted content (tainted); write/exec requires explicit confirmation",
+		}
+	}
+	return eval
+}
+
+// runGlobalMCPTool runs a tool of the deployment-wide MCP manager.
+func (e *Engine) runGlobalMCPTool(ctx context.Context, meta session.SessionMeta, callID, server, tool string, args json.RawMessage) session.ContentBlock {
+	if e.cfg.MCP == nil {
+		return errBlock(callID, "MCP manager is not configured")
+	}
+	if meta.PermissionMode == protocol.PermissionModePlan {
+		return errBlock(callID, "MCP tool execution disabled in Plan Mode")
+	}
+	out, isErr, err := e.cfg.MCP.CallTool(ctx, server, tool, args)
+	if err != nil {
+		return errBlock(callID, err.Error())
+	}
+	return session.ContentBlock{
+		Type:       "tool_result",
+		ToolCallID: callID,
+		Content:    applyToolResultBudget(out, e.cfg.MaxToolResultChars),
+		IsError:    isErr,
+	}
+}
+
+// runServiceTool prepares a service tool, gates it by the effect Prepare
+// reports, and runs it.
+func (e *Engine) runServiceTool(
 	ctx context.Context,
-	hooks BotHooks,
-	caller tenant.Principal,
+	prof *scenario.Profile,
 	meta session.SessionMeta,
 	turnID string,
-	prof BotRuntimeProfile,
+	iter int,
+	completedSoFar []session.ContentBlock,
+	tool scenario.Tool,
 	tc llm.ToolCall,
-) session.ContentBlock {
-	bg := context.Background()
-	callID := tc.ID
-	if callID == "" {
-		callID = "call_" + uuid.NewString()
+	remaining []llm.ToolCall,
+) (session.ContentBlock, bool) {
+	pf, err := tool.Handler.Prepare(ctx, e.toolCall(meta, turnID, tc))
+	if err != nil {
+		var denied *scenario.DeniedError
+		if errors.As(err, &denied) {
+			_, _ = e.store.AppendEvent(context.Background(), meta.SessionID, turnID, "tool_denied", map[string]any{
+				"tool_call_id": tc.ID,
+				"tool_name":    tc.Name,
+				"reason":       denied.Reason,
+			})
+		}
+		return errBlock(tc.ID, err.Error()), false
 	}
+	effect := pf.Effect
+	if effect == "" {
+		effect = scenario.ToolEffect(tool)
+	}
+	if meta.PermissionMode == protocol.PermissionModePlan && effect != protocol.EffectNone {
+		return errBlock(tc.ID, "mutating cloud/MCP tool execution is disabled in Plan Mode"), false
+	}
+	if effect == protocol.EffectExternal {
+		kind := pf.GateKind
+		if kind != gateTakeover {
+			kind = gateApproval
+		}
+		return e.openGate(prof, meta, turnID, iter, kind, "cloud:"+tc.Name, pf.Reason, pf.Preview, completedSoFar, tc, remaining)
+	}
+	return e.executeService(ctx, prof, meta, turnID, iter, tool, tc, pf.Reason, pf.Preview, completedSoFar, remaining)
+}
+
+// executeService runs a service tool that has passed the gate. A Suspend parks
+// the turn on a checkpoint and dispatches the external work once it is saved.
+func (e *Engine) executeService(
+	ctx context.Context,
+	prof *scenario.Profile,
+	meta session.SessionMeta,
+	turnID string,
+	iter int,
+	tool scenario.Tool,
+	tc llm.ToolCall,
+	reason string,
+	preview any,
+	completedSoFar []session.ContentBlock,
+	remaining []llm.ToolCall,
+) (session.ContentBlock, bool) {
+	bg := context.Background()
+	if tc.ID == "" {
+		tc.ID = "call_" + uuid.NewString()
+	}
+	callID := tc.ID
 	execID := "exec_" + uuid.NewString()
 	_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "tool_started", map[string]any{
 		"execution_id": execID,
@@ -1595,31 +1642,53 @@ func (e *Engine) executeBotCloudToolTracked(
 		"tool_name":    tc.Name,
 		"arguments":    tc.Arguments,
 	})
-	out, isErr, taintTurn, concludeTurn, err := hooks.ExecuteBotCloudTool(ctx, caller, meta.SessionID, turnID, meta.RunnerID, prof, tc.Name, tc.Arguments)
-	if taintTurn || concludeTurn {
-		rt := e.getRuntime(meta.SessionID)
-		rt.mu.Lock()
-		if taintTurn {
-			rt.taintedTurn = true
-		}
-		if concludeTurn {
-			rt.concludeTurn = true
-		}
-		rt.mu.Unlock()
-	}
-	if err != nil {
+	finishErr := func(msg string) session.ContentBlock {
 		_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "tool_finished", map[string]any{
 			"execution_id": execID,
 			"tool_call_id": callID,
 			"tool_name":    tc.Name,
 			"status":       "error",
-			"error":        err.Error(),
+			"error":        msg,
 		})
-		return errBlock(callID, err.Error())
+		return errBlock(callID, msg)
 	}
-	bounded := applyToolResultBudget(out, e.cfg.MaxToolResultChars)
+
+	res, err := tool.Handler.Execute(ctx, e.toolCall(meta, turnID, tc))
+	e.applyResultFlags(meta.SessionID, res)
+	if err != nil {
+		return finishErr(err.Error()), false
+	}
+
+	if s := res.Suspend; s != nil {
+		if s.Kind == "" || isUserGate(s.Kind) {
+			return finishErr(fmt.Sprintf("%s suspended the turn with invalid kind %q", tc.Name, s.Kind)), false
+		}
+		gateID := gateIDFor(s.Kind)
+		var raw json.RawMessage
+		if preview != nil {
+			raw, _ = json.Marshal(preview)
+		}
+		cp := e.buildCheckpoint(gateID, s.Kind, meta, turnID, iter, "", reason, raw, completedSoFar, tc, remaining)
+		if err := e.store.SaveCheckpoint(bg, cp); err != nil {
+			return finishErr("failed to persist " + s.Kind + " checkpoint: " + err.Error()), false
+		}
+		e.notifyGate(prof, meta, turnID, gateID, s.Kind, tc, reason, cp.Tainted)
+		if dispatch := s.Dispatch; dispatch != nil {
+			caller := tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}
+			sessionID := meta.SessionID
+			go func() {
+				authBg := tenant.WithPrincipal(bg, caller)
+				if derr := dispatch(authBg, gateID); derr != nil {
+					_ = e.ResumeGate(authBg, gateID, sessionID, scenario.ToolResult{Output: derr.Error(), IsError: true})
+				}
+			}()
+		}
+		return session.ContentBlock{}, true
+	}
+
+	bounded := applyToolResultBudget(res.Output, e.cfg.MaxToolResultChars)
 	status := protocol.ToolStatusOk
-	if isErr {
+	if res.IsError {
 		status = protocol.ToolStatusError
 	}
 	_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "tool_finished", map[string]any{
@@ -1633,8 +1702,145 @@ func (e *Engine) executeBotCloudToolTracked(
 		Type:       "tool_result",
 		ToolCallID: callID,
 		Content:    bounded,
-		IsError:    isErr,
+		IsError:    res.IsError,
+	}, false
+}
+
+// openGate parks the turn on a pending item the user resolves through
+// RespondApproval: an approval card or a takeover.
+func (e *Engine) openGate(
+	prof *scenario.Profile,
+	meta session.SessionMeta,
+	turnID string,
+	iter int,
+	kind, ruleKey, reason string,
+	preview any,
+	completedSoFar []session.ContentBlock,
+	tc llm.ToolCall,
+	remaining []llm.ToolCall,
+) (session.ContentBlock, bool) {
+	bg := context.Background()
+	isTainted := e.isTainted(meta.SessionID)
+	if isTainted {
+		preview = attachTaintPreview(preview)
 	}
+	var raw json.RawMessage
+	if preview != nil {
+		raw, _ = json.Marshal(preview)
+	}
+	gateID := gateIDFor(kind)
+	cp := e.buildCheckpoint(gateID, kind, meta, turnID, iter, ruleKey, reason, raw, completedSoFar, tc, remaining)
+	if err := e.store.SaveCheckpoint(bg, cp); err != nil {
+		return errBlock(tc.ID, "failed to persist approval checkpoint: "+err.Error()), false
+	}
+	payload := map[string]any{
+		"approval_id":  gateID,
+		"gate_kind":    kind,
+		"tool_call_id": tc.ID,
+		"tool_name":    tc.Name,
+		"reason":       reason,
+		"arguments":    tc.Arguments,
+		"tainted":      isTainted,
+	}
+	if preview != nil {
+		payload["outbound_request"] = preview
+	}
+	_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "approval_requested", payload)
+	e.notifyGate(prof, meta, turnID, gateID, kind, tc, reason, isTainted)
+	return session.ContentBlock{}, true
+}
+
+func (e *Engine) notifyGate(prof *scenario.Profile, meta session.SessionMeta, turnID, gateID, kind string, tc llm.ToolCall, reason string, tainted bool) {
+	if prof.Lifecycle == nil {
+		return
+	}
+	prof.Lifecycle.OnGate(context.Background(), scenario.GateInfo{
+		Session:   e.sessionRef(meta),
+		TurnID:    turnID,
+		GateID:    gateID,
+		Kind:      kind,
+		ToolName:  tc.Name,
+		Reason:    reason,
+		Arguments: tc.Arguments,
+		Tainted:   tainted,
+	})
+}
+
+// executeOp runs a catalogue operation that has passed the gate; approved is set
+// when the user confirmed it.
+func (e *Engine) executeOp(ctx context.Context, prof *scenario.Profile, meta session.SessionMeta, turnID string, tool scenario.Tool, tc llm.ToolCall, approved bool) session.ContentBlock {
+	switch tool.Op {
+	case opPlanExit:
+		_ = e.store.UpdatePermissionMode(context.Background(), meta.SessionID, protocol.PermissionModeDefault)
+		msg := "Exited Plan Mode."
+		if approved {
+			msg = "Plan approved by user. Transitioned out of Plan Mode; you may now implement the plan."
+		}
+		return session.ContentBlock{Type: "tool_result", ToolCallID: tc.ID, Content: msg}
+	case opWebSearch:
+		if approved {
+			rt := e.getRuntime(meta.SessionID)
+			rt.mu.Lock()
+			rt.taintedTurn = true
+			rt.mu.Unlock()
+		}
+		return e.executeApprovedWebSearch(ctx, meta, turnID, tc)
+	}
+	c, ok := protocol.Tools().Lookup(tool.Op)
+	if !ok || c.Executor != protocol.ExecutorRunner {
+		return errBlock(tc.ID, fmt.Sprintf("Tool %q cannot be run here.", tc.Name))
+	}
+	runnerID := meta.RunnerID
+	if tool.Target == scenario.TargetDevice {
+		if !prof.Device.Usable() {
+			return errBlock(tc.ID, "The user's computer is not connected or not granted for this session.")
+		}
+		runnerID = prof.Device.RunnerID
+	}
+	return e.dispatchApprovedRunnerTool(ctx, meta, turnID, tc, runnerID, tool.Op)
+}
+
+// toolCall is the call as a ToolHandler sees it.
+func (e *Engine) toolCall(meta session.SessionMeta, turnID string, tc llm.ToolCall) scenario.ToolCall {
+	rt := e.getRuntime(meta.SessionID)
+	rt.mu.Lock()
+	tainted, origin := rt.taintedTurn, rt.originPrompt
+	rt.mu.Unlock()
+	return scenario.ToolCall{
+		ID:           tc.ID,
+		Name:         tc.Name,
+		Arguments:    tc.Arguments,
+		Session:      e.sessionRef(meta),
+		TurnID:       turnID,
+		Tainted:      tainted,
+		OriginPrompt: origin,
+	}
+}
+
+// applyResultFlags records what a tool result says about the turn.
+func (e *Engine) applyResultFlags(sessionID string, res scenario.ToolResult) {
+	if !res.Taint && !res.EndTurn && !res.Quiet {
+		return
+	}
+	rt := e.getRuntime(sessionID)
+	rt.mu.Lock()
+	if res.Taint {
+		rt.taintedTurn = true
+	}
+	if res.EndTurn {
+		rt.concludeTurn = true
+	}
+	if res.Quiet {
+		rt.quietTurn = true
+	}
+	rt.mu.Unlock()
+}
+
+func (e *Engine) isTainted(sessionID string) bool {
+	rt := e.getRuntime(sessionID)
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.taintedTurn
 }
 
 func (e *Engine) executeApprovedWebSearch(ctx context.Context, meta session.SessionMeta, turnID string, tc llm.ToolCall) session.ContentBlock {
@@ -1700,9 +1906,25 @@ func hasNonEmptyThinking(parts []session.StreamedThinkingPart) bool {
 	return false
 }
 
-// runSubagentSync executes an isolated `Explore` / `Plan` / `general-purpose` subagent loop
-// sharing the parent's `RunnerID` while enforcing strict `DisallowedTools` and context isolation.
-func (e *Engine) runSubagentSync(ctx context.Context, parentMeta session.SessionMeta, parentTurnID, parentCallID string, rawArgs json.RawMessage) session.ContentBlock {
+// lookupSubagent finds an agent type by name, case-insensitively, and falls back
+// to general-purpose.
+func lookupSubagent(subagents map[string]scenario.Subagent, typ string) (scenario.Subagent, bool) {
+	typ = strings.TrimSpace(typ)
+	if sa, ok := subagents[typ]; ok {
+		return sa, true
+	}
+	for k, sa := range subagents {
+		if strings.EqualFold(k, typ) {
+			return sa, true
+		}
+	}
+	sa, ok := subagents["general-purpose"]
+	return sa, ok
+}
+
+// runSubagentSync runs one of the profile's subagents in an isolated sidechain
+// session on the parent's primary computer, offering only the subagent's tools.
+func (e *Engine) runSubagentSync(ctx context.Context, prof *scenario.Profile, parentMeta session.SessionMeta, parentTurnID, parentCallID string, rawArgs json.RawMessage) session.ContentBlock {
 	bg := context.Background()
 	var args struct {
 		SubagentType string `json:"subagent_type"`
@@ -1713,7 +1935,10 @@ func (e *Engine) runSubagentSync(ctx context.Context, parentMeta session.Session
 		return errBlock(parentCallID, "invalid Agent arguments: prompt is required")
 	}
 
-	def := prompt.LookupSubagentDefinition(args.SubagentType)
+	def, ok := lookupSubagent(prof.Subagents, args.SubagentType)
+	if !ok {
+		return errBlock(parentCallID, fmt.Sprintf("subagent type %q is not available in this session", args.SubagentType))
+	}
 	subMode := parentMeta.PermissionMode
 	if def.ReadOnly {
 		subMode = protocol.PermissionModePlan
@@ -1736,7 +1961,7 @@ func (e *Engine) runSubagentSync(ctx context.Context, parentMeta session.Session
 	_, _ = e.store.AppendEvent(bg, parentMeta.SessionID, parentTurnID, "subagent_started", map[string]any{
 		"tool_call_id":     parentCallID,
 		"subagent_session": subSess.SessionID,
-		"subagent_type":    def.AgentType,
+		"subagent_type":    def.Type,
 		"description":      args.Description,
 	})
 
@@ -1746,7 +1971,7 @@ func (e *Engine) runSubagentSync(ctx context.Context, parentMeta session.Session
 		Blocks:    []session.ContentBlock{{Type: "text", Text: args.Prompt}},
 	})
 
-	allowedTools := e.filterSpecsByRunner(bg, parentMeta.RunnerID, llm.CLIParityToolSpecs(def.DisallowedTools))
+	allowedTools := toolSpecs(e.offeredTools(bg, def.Tools, parentMeta.RunnerID, nil))
 	var finalReport string
 
 	for step := 0; step < e.cfg.MaxSubagentSteps; step++ {
@@ -1807,18 +2032,19 @@ func (e *Engine) runSubagentSync(ctx context.Context, parentMeta session.Session
 
 		var subResults []session.ContentBlock
 		for _, tc := range res.ToolCalls {
-			if def.DisallowedTools[tc.Name] {
-				subResults = append(subResults, errBlock(tc.ID, "tool "+tc.Name+" is disallowed in "+def.AgentType+" subagent"))
+			t, ok := lookupTool(def.Tools, tc.Name)
+			if !ok || t.Handler != nil || t.Target != scenario.TargetPrimary {
+				subResults = append(subResults, errBlock(tc.ID, "tool "+tc.Name+" is not available in "+def.Type+" subagent"))
 				continue
 			}
-			if def.ReadOnly && !policy.IsReadOnlyTool(tc.Name) {
-				ev := e.policy.Evaluate(subSess.SessionID, protocol.PermissionModePlan, tc.Name, tc.Arguments)
+			if def.ReadOnly && !policy.IsReadOnlyTool(t.Op) {
+				ev := e.policy.Evaluate(subSess.SessionID, protocol.PermissionModePlan, t.Op, tc.Arguments)
 				if ev.Verdict != policy.VerdictAllow {
 					subResults = append(subResults, errBlock(tc.ID, "read-only subagent cannot run mutating tool: "+tc.Name))
 					continue
 				}
 			}
-			subResults = append(subResults, e.dispatchApprovedRunnerTool(ctx, subSess, parentTurnID, tc))
+			subResults = append(subResults, e.dispatchApprovedRunnerTool(ctx, subSess, parentTurnID, tc, parentMeta.RunnerID, t.Op))
 		}
 		_, _ = e.store.AppendEntry(bg, session.Entry{
 			SessionID: subSess.SessionID,
@@ -1830,7 +2056,7 @@ func (e *Engine) runSubagentSync(ctx context.Context, parentMeta session.Session
 	_, _ = e.store.AppendEvent(bg, parentMeta.SessionID, parentTurnID, "subagent_completed", map[string]any{
 		"tool_call_id":     parentCallID,
 		"subagent_session": subSess.SessionID,
-		"subagent_type":    def.AgentType,
+		"subagent_type":    def.Type,
 	})
 	if strings.TrimSpace(finalReport) == "" {
 		finalReport = "(subagent finished with empty report)"
@@ -1842,7 +2068,10 @@ func (e *Engine) runSubagentSync(ctx context.Context, parentMeta session.Session
 	}
 }
 
-func (e *Engine) dispatchApprovedRunnerTool(ctx context.Context, meta session.SessionMeta, turnID string, tc llm.ToolCall) session.ContentBlock {
+// dispatchApprovedRunnerTool sends a runner operation that has passed the gate to
+// runnerID. Events carry the model-facing name; the wire carries only the
+// canonical operation (the hub downgrades it for protocol 1.0 runners).
+func (e *Engine) dispatchApprovedRunnerTool(ctx context.Context, meta session.SessionMeta, turnID string, tc llm.ToolCall, runnerID, op string) session.ContentBlock {
 	bg := context.Background()
 	callID := tc.ID
 	if callID == "" {
@@ -1864,16 +2093,14 @@ func (e *Engine) dispatchApprovedRunnerTool(ctx context.Context, meta session.Se
 	rt.cancelTool = cancelTool
 	rt.mu.Unlock()
 
-	res, err := e.runners.ExecuteTool(toolCtx, meta.RunnerID, protocol.ToolExecuteParams{
+	res, err := e.runners.ExecuteTool(toolCtx, runnerID, protocol.ToolExecuteParams{
 		ExecutionID:    execID,
 		IdempotencyKey: idemKey,
 		SessionID:      meta.SessionID,
 		TurnID:         turnID,
-		// The model calls tools by Profile name ("Read"); the wire carries only the
-		// canonical operation name ("fs.read"). The hub downgrades it for 1.0 runners.
-		ToolName:  protocol.Tools().Canonical(tc.Name),
-		Arguments: tc.Arguments,
-		TimeoutMs: 60_000,
+		ToolName:       op,
+		Arguments:      tc.Arguments,
+		TimeoutMs:      60_000,
 	}, func(chunk protocol.ToolStreamParams) {
 		_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "tool_stream", map[string]any{
 			"execution_id": execID,
@@ -1992,18 +2219,14 @@ func (e *Engine) finishTurn(sessionID, turnID string, status session.TurnStatus,
 	switch final {
 	case session.TurnCancelled:
 		_, _ = e.store.AppendEvent(bg, sessionID, turnID, "turn_cancelled", map[string]any{})
-		if hooks := e.getBotHooks(); hooks != nil {
-			hooks.OnBotTurnTerminated(bg, sessionID, turnID, final)
-		}
+		e.turnEnded(bg, sessionID, turnID, final, 0, false)
 	case session.TurnFailed:
 		msg := "unknown error"
 		if turnErr != nil {
 			msg = turnErr.Error()
 		}
 		_, _ = e.store.AppendEvent(bg, sessionID, turnID, "turn_failed", map[string]any{"error": msg})
-		if hooks := e.getBotHooks(); hooks != nil {
-			hooks.OnBotTurnTerminated(bg, sessionID, turnID, final)
-		}
+		e.turnEnded(bg, sessionID, turnID, final, 0, false)
 	}
 	return final == status
 }
@@ -2076,7 +2299,7 @@ func (e *Engine) DrainQueuedTurn(sessionID string) {
 func (e *Engine) resolveProviderAndModel(ctx context.Context, meta session.SessionMeta) (llm.Provider, string) {
 	activeProvider := e.provider
 	activeModel := meta.Model
-	if upResolver, ok := e.getBotHooks().(UserProviderResolver); ok {
+	if upResolver := e.getUserProviders(); upResolver != nil {
 		userProv, userDefaultModel := upResolver.ResolveUserProvider(ctx, tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID})
 		if userProv != nil {
 			activeProvider = userProv

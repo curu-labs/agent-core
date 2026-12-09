@@ -222,7 +222,13 @@ var (
 )
 
 func GetCompactPrompt(customInstructions string) string {
-	p := noToolsPreamble + baseCompactPrompt
+	return WrapCompactPrompt(baseCompactPrompt, customInstructions)
+}
+
+// WrapCompactPrompt puts a scenario's compaction instruction between the
+// no-tools preamble and trailer, appending any custom instructions.
+func WrapCompactPrompt(body, customInstructions string) string {
+	p := noToolsPreamble + body
 	if strings.TrimSpace(customInstructions) != "" {
 		p += "\n\nAdditional Instructions:\n" + strings.TrimSpace(customInstructions)
 	}

@@ -1,8 +1,10 @@
-package prompt
+package botcompat
 
 import (
 	"fmt"
 	"strings"
+
+	"github.com/curu-labs/agent-core/prompt"
 )
 
 const OfficeSyspromptPrefix = "You are VBot, a 7x24 AI office and operations teammate."
@@ -21,7 +23,7 @@ Your summary inside <summary>...</summary> tags MUST include the following 5 sec
 // BuildOfficeBotSystemPrompt composes the dedicated daily-office & cross-app collaboration
 // system prompt for persistent VBot teammates (grounded in the user's lightweight Office VM,
 // free of VCoder's SWE-only CLI biases, and delegating heavy repository coding to vcoder-cloud).
-func BuildOfficeBotSystemPrompt(opts SystemPromptOptions) string {
+func BuildOfficeBotSystemPrompt(opts prompt.SystemPromptOptions) string {
 	hasTool := func(name string) bool {
 		if len(opts.EnabledTools) == 0 {
 			return true
@@ -31,7 +33,7 @@ func BuildOfficeBotSystemPrompt(opts SystemPromptOptions) string {
 
 	intro := strings.Join([]string{
 		"You are a persistent digital colleague assisting the user with daily office workflows, project coordination, research, reporting, routine patrols, and cross-tool automation.",
-		CyberRiskInstruction,
+		prompt.CyberRiskInstruction,
 		"IMPORTANT: Never invent URLs, ticket numbers, or external facts. Rely on connected apps, workspace files, or verified search results.",
 	}, "\n\n")
 
@@ -109,7 +111,7 @@ func BuildOfficeBotSystemPrompt(opts SystemPromptOptions) string {
 		envSection,
 		langSection,
 		opts.MCPInstructions,
-		SummarizeToolResultsSection,
+		prompt.SummarizeToolResultsSection,
 		opts.AppendSystemPrompt,
 	}
 
@@ -123,10 +125,5 @@ func BuildOfficeBotSystemPrompt(opts SystemPromptOptions) string {
 }
 
 func GetOfficeCompactPrompt(customInstructions string) string {
-	p := noToolsPreamble + officeCompactPrompt
-	if strings.TrimSpace(customInstructions) != "" {
-		p += "\n\nAdditional Instructions:\n" + strings.TrimSpace(customInstructions)
-	}
-	p += noToolsTrailer
-	return p
+	return prompt.WrapCompactPrompt(officeCompactPrompt, customInstructions)
 }
