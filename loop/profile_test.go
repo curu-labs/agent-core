@@ -71,10 +71,18 @@ func (l *lifecycleRecorder) OnTurnEnd(_ context.Context, t scenario.TurnEnd) {
 	l.ends = append(l.ends, t)
 }
 
-func (l *lifecycleRecorder) snapshot() lifecycleRecorder {
+// lifecycleCalls is a copy of what a lifecycleRecorder saw.
+type lifecycleCalls struct {
+	before []scenario.TurnInfo
+	usage  []scenario.UsageInfo
+	gates  []scenario.GateInfo
+	ends   []scenario.TurnEnd
+}
+
+func (l *lifecycleRecorder) snapshot() lifecycleCalls {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return lifecycleRecorder{
+	return lifecycleCalls{
 		before: append([]scenario.TurnInfo(nil), l.before...),
 		usage:  append([]scenario.UsageInfo(nil), l.usage...),
 		gates:  append([]scenario.GateInfo(nil), l.gates...),
@@ -84,7 +92,7 @@ func (l *lifecycleRecorder) snapshot() lifecycleRecorder {
 
 // waitEnds waits until OnTurnEnd has been called n times; the engine reports the
 // end of a turn after its final event.
-func (l *lifecycleRecorder) waitEnds(t *testing.T, n int) lifecycleRecorder {
+func (l *lifecycleRecorder) waitEnds(t *testing.T, n int) lifecycleCalls {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {

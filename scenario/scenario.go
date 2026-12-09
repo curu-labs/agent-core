@@ -186,10 +186,25 @@ type Subagent struct {
 	ReadOnly bool
 }
 
-// Waitable is an event kind the wait.for tool can wait on.
+// Waitable is an event kind the wait.for tool can wait on. The engine offers a
+// profile's wait.for tool only when the profile has Waitables, and fills their
+// kinds into the tool's event enum.
 type Waitable struct {
 	Kind        string
 	Description string
+}
+
+// Event is delivered through Engine.Deliver to the sessions waiting for it.
+type Event struct {
+	Kind string
+	// Key picks the waits registered with this key, plus the waits of the kind
+	// registered without one. An event without a key wakes only the latter.
+	Key string
+	// SessionID, when set, restricts delivery to that session.
+	SessionID string
+	// Payload is shown to the model when it wakes: a JSON string as text,
+	// anything else as JSON.
+	Payload json.RawMessage
 }
 
 // RawArgs is a convenience for building a ToolCall in tests and adapters.

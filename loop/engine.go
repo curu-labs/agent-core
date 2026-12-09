@@ -33,6 +33,7 @@ const (
 	opUserAsk    = "user.ask"
 	opAgentSpawn = "agent.spawn"
 	opWebSearch  = "web.search"
+	opWaitFor    = "wait.for"
 )
 
 // Pending-item kinds the engine resolves itself; any other kind waits on ResumeGate.
@@ -709,22 +710,49 @@ func (e *Engine) startFreshTurn(ctx context.Context, sessionID, turnID, requeste
 }
 
 func (e *Engine) startBootstrapTurn(ctx context.Context, sessionID, turnID, hiddenPrompt string) {
+	e.startHiddenTurn(ctx, sessionID, turnID, hiddenTurn{
+		prompt:       hiddenPrompt,
+		originPrompt: hiddenPrompt,
+		origin:       "bootstrap",
+		quiet:        true,
+	})
+}
+
+// hiddenTurn is a turn started by the system rather than a user message: its
+// prompt is recorded as a hidden user entry with Subtype origin.
+type hiddenTurn struct {
+	prompt       string
+	originPrompt string
+	origin       string
+	quiet        bool
+	// extra is merged into the turn_started event.
+	extra map[string]any
+}
+
+func (e *Engine) startHiddenTurn(ctx context.Context, sessionID, turnID string, h hiddenTurn) {
 	rt := e.getRuntime(sessionID)
 	rt.mu.Lock()
-	rt.originPrompt = hiddenPrompt
-	rt.quietTurn = true
+	rt.originPrompt = h.originPrompt
+	rt.quietTurn = h.quiet
 	rt.concludeTurn = false
 	rt.taintedTurn = false
 	rt.mu.Unlock()
 
 	bg := context.Background()
-	entryID := "msg_boot_" + uuid.NewString()
-	evt, _ := e.store.AppendEvent(bg, sessionID, turnID, "turn_started", map[string]any{
+	entryID := "msg_" + h.origin + "_" + uuid.NewString()
+	if h.origin == "bootstrap" {
+		entryID = "msg_boot_" + uuid.NewString()
+	}
+	payload := map[string]any{
 		"entry_id":   entryID,
 		"message_id": entryID,
 		"hidden":     true,
-		"origin":     "bootstrap",
-	})
+		"origin":     h.origin,
+	}
+	for k, v := range h.extra {
+		payload[k] = v
+	}
+	evt, _ := e.store.AppendEvent(bg, sessionID, turnID, "turn_started", payload)
 
 	if _, err := e.store.AppendEntry(bg, session.Entry{
 		ID:        entryID,
@@ -732,8 +760,8 @@ func (e *Engine) startBootstrapTurn(ctx context.Context, sessionID, turnID, hidd
 		TurnID:    turnID,
 		EventSeq:  evt.Seq,
 		Role:      session.RoleUser,
-		Subtype:   "bootstrap",
-		Blocks:    []session.ContentBlock{{Type: "text", Text: hiddenPrompt}},
+		Subtype:   h.origin,
+		Blocks:    []session.ContentBlock{{Type: "text", Text: h.prompt}},
 	}); err != nil {
 		e.finishTurn(sessionID, turnID, session.TurnFailed, err)
 		return
@@ -1276,7 +1304,16 @@ func (e *Engine) runLLMAutoCompact(ctx context.Context, prof *scenario.Profile, 
 // profile's tools the target runners support, then the global MCP tools the
 // profile does not already offer under the same name.
 func (e *Engine) turnToolSpecs(ctx context.Context, prof *scenario.Profile, meta session.SessionMeta) ([]llm.ToolSpec, string) {
-	specs := toolSpecs(e.offeredTools(ctx, prof.Tools, meta.RunnerID, prof.Device))
+	var specs []llm.ToolSpec
+	for _, t := range e.offeredTools(ctx, prof.Tools, meta.RunnerID, prof.Device) {
+		if t.Op == opWaitFor {
+			if len(prof.Waitables) == 0 {
+				continue
+			}
+			t.Spec = waitForSpec(t.Spec, prof.Waitables)
+		}
+		specs = append(specs, t.Spec)
+	}
 	var mcpInstructions string
 	if e.cfg.MCP != nil {
 		for _, s := range e.cfg.MCP.ToolSpecs() {
@@ -1476,6 +1513,9 @@ func (e *Engine) runOrCheckpointSingleTool(
 		})
 		e.notifyGate(prof, meta, turnID, questionID, gateQuestion, tc, "", cp.Tainted)
 		return session.ContentBlock{}, true
+
+	case opWaitFor:
+		return e.registerWait(prof, meta, turnID, tc), false
 
 	case opAgentSpawn:
 		eval := e.policy.Evaluate(meta.SessionID, meta.PermissionMode, op, tc.Arguments)

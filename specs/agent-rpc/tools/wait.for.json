@@ -1,0 +1,60 @@
+{
+  "name": "wait.for",
+  "model_names": [
+    "wait_for"
+  ],
+  "executor": "engine",
+  "capability": "",
+  "since": "1.1",
+  "effect": "none",
+  "description": "Register a wait for an event and end the turn. The engine records the wait in the session store; a later turn starts when a matching event is delivered (Engine.Deliver) or the timeout passes (Engine.FireDueWaits). The event kinds are the profile's Waitables; the engine fills them into the event enum.",
+  "args": {
+    "type": "object",
+    "properties": {
+      "event": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Kind of event to wait for."
+      },
+      "key": {
+        "type": "string",
+        "description": "Which event of that kind, e.g. a task or process id. Omit to wake on any event of the kind."
+      },
+      "timeout_minutes": {
+        "type": "integer",
+        "description": "Wake up after this many minutes (1..1440) if no matching event arrives."
+      },
+      "note": {
+        "type": "string",
+        "description": "Note to yourself, shown again when you wake up."
+      }
+    },
+    "required": [
+      "event",
+      "timeout_minutes"
+    ],
+    "additionalProperties": false
+  },
+  "result": {
+    "type": "string",
+    "description": "tool_result content returned to the model; the turn ends after it"
+  },
+  "examples": [
+    {
+      "name": "wait for a task",
+      "arguments": {
+        "event": "task_done",
+        "key": "task_42",
+        "timeout_minutes": 30,
+        "note": "Review the task result and report to the user."
+      }
+    },
+    {
+      "name": "timer",
+      "arguments": {
+        "event": "timer",
+        "timeout_minutes": 10
+      }
+    }
+  ]
+}

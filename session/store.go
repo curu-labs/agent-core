@@ -211,6 +211,14 @@ type Store interface {
 	SaveSessionRule(ctx context.Context, sessionID, ruleKey string) error
 	HasSessionRule(ctx context.Context, sessionID, ruleKey string) (bool, error)
 
+	// Waits registered by wait.for (see SessionWait).
+	SaveWait(ctx context.Context, w SessionWait) error
+	SessionWaits(ctx context.Context, sessionID string) ([]SessionWait, error)
+	MatchWaits(ctx context.Context, kind, key, sessionID string) ([]SessionWait, error)
+	DueWaits(ctx context.Context, nowMs int64, limit int) ([]SessionWait, error)
+	MarkWaitArrived(ctx context.Context, waitID string, payload json.RawMessage, nowMs int64) (bool, error)
+	ClaimWait(ctx context.Context, waitID, turnID string) (SessionWait, error)
+
 	SaveCheckpoint(ctx context.Context, cp TurnCheckpoint) error
 	ClaimCheckpoint(ctx context.Context, gateID string) (TurnCheckpoint, error)
 	Checkpoint(ctx context.Context, gateID string) (TurnCheckpoint, error)
@@ -406,6 +414,7 @@ func (s *SQLStore) initSchema() error {
 			PRIMARY KEY (session_id, seq)
 		);`,
 	)
+	stmts = append(stmts, waitsSchema()...)
 	for _, q := range stmts {
 		if _, err := s.db.Exec(q); err != nil {
 			return fmt.Errorf("init schema: %w", err)
@@ -597,6 +606,7 @@ func (s *SQLStore) DeleteSession(ctx context.Context, p tenant.Principal, sessio
 	_, _ = tx.ExecContext(ctx, s.rebind(`DELETE FROM session_rules WHERE session_id = ?`), sessionID)
 	_, _ = tx.ExecContext(ctx, s.rebind(`DELETE FROM pending_messages WHERE session_id = ?`), sessionID)
 	_, _ = tx.ExecContext(ctx, s.rebind(`DELETE FROM turn_cancellations WHERE session_id = ?`), sessionID)
+	_, _ = tx.ExecContext(ctx, s.rebind(`DELETE FROM session_waits WHERE session_id = ?`), sessionID)
 	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM sessions WHERE session_id = ?`), sessionID); err != nil {
 		return err
 	}
