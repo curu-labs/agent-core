@@ -15,6 +15,8 @@ Consumers:
 - **vbot-app** embeds `vcoder-runner` as the local executor
 - **vbot-deploy** builds `vcoder-runner` into the cloud machine image
 
+> **This repository is the only place where this code may be changed.** Downstream repos consume it through `go.mod` / Cargo `git + tag` (or the released runner binaries) and must not keep or patch their own copies of these packages or crates.
+
 The engine itself does not depend on the scenario. A deployment differs only in its prompt, tool catalogue and orchestration. These are plugged in through `loop.BotHooks` and `loop.BotRuntimeProfile.Scenario`.
 
 ## Go packages
