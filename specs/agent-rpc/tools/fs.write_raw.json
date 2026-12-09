@@ -5,6 +5,8 @@
   "capability": "fs.write",
   "since": "1.0",
   "effect": "sandbox",
+  "effect_escalation": "sensitive_paths",
+  "category": "edit",
   "description": "Write base64 bytes to a file inside the workspace (10 MiB limit). Used by services, never exposed to the model.",
   "args": {
     "type": "object",

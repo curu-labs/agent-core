@@ -8,6 +8,7 @@
   "capability": "worktree",
   "since": "1.1",
   "effect": "sandbox",
+  "category": "exec",
   "description": "Create (or reuse) a git worktree under .vcoder/worktrees/<name> and confine the session to it.",
   "args": {
     "type": "object",

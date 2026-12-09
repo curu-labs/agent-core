@@ -86,6 +86,9 @@ type Preflight struct {
 	// Reason shown on the pending item: the approval card, or the item that waits
 	// on a Suspend returned by Execute.
 	Reason string
+	// AlwaysConfirm keeps the role's allow rules from waiving the confirmation of
+	// an external call, e.g. opening a pull request.
+	AlwaysConfirm bool
 }
 
 // ToolResult is what a service tool returns.

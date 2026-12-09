@@ -33,6 +33,11 @@ type Options struct {
 	// WebSearch returns the web search tool spec when a trusted backend is
 	// configured, or nil.
 	WebSearch func() *llm.ToolSpec
+	// RunnerSandboxed reports whether an online runner is a sandbox; ok is false
+	// when the runner is unknown (offline).
+	RunnerSandboxed func(ctx context.Context, runnerID string) (sandboxed, ok bool)
+	// PermissionMode returns a session's v0.2 permission mode.
+	PermissionMode func(ctx context.Context, sessionID string) protocol.PermissionMode
 }
 
 func (o Options) webSearch() *llm.ToolSpec {
@@ -42,19 +47,75 @@ func (o Options) webSearch() *llm.ToolSpec {
 	return o.WebSearch()
 }
 
+// desktopDevice interprets a v0.2 session bound to a desktop runner
+// (sandboxed=false) as a session without a primary computer whose tools run on
+// the user's device, granted by the session's permission mode (see GrantForMode).
+// It returns nil for a sandbox or a runner that is not online: a cloud VM that
+// sleeps is woken only after the profile is resolved, and the engine still
+// confirms sandbox-effect calls on a primary runner that turns out not to be a
+// sandbox.
+func (o Options) desktopDevice(ctx context.Context, s scenario.SessionRef) *scenario.Device {
+	if s.PrimaryRunnerID == "" || o.RunnerSandboxed == nil {
+		return nil
+	}
+	if sandboxed, ok := o.RunnerSandboxed(ctx, s.PrimaryRunnerID); !ok || sandboxed {
+		return nil
+	}
+	mode := protocol.PermissionModeDefault
+	if o.PermissionMode != nil {
+		mode = o.PermissionMode(ctx, s.SessionID)
+	}
+	return &scenario.Device{RunnerID: s.PrimaryRunnerID, Grant: GrantForMode(mode)}
+}
+
+// GrantForMode converts a v0.2 session permission mode into a device grant:
+// default → ask, auto_edit → edit, bypass → all. Plan mode keeps asking; it
+// only allows reads anyway.
+func GrantForMode(mode protocol.PermissionMode) scenario.DeviceGrant {
+	switch mode {
+	case protocol.PermissionModeAutoEdit:
+		return scenario.GrantEdit
+	case protocol.PermissionModeBypass:
+		return scenario.GrantAll
+	}
+	return scenario.GrantAsk
+}
+
 // CodingResolver gives every session the coding profile. It is the engine's
 // default when no resolver is configured.
 func CodingResolver(opts Options) scenario.ProfileResolver {
-	return scenario.ProfileResolverFunc(func(context.Context, scenario.SessionRef) (*scenario.Profile, error) {
-		return codingProfile(opts, nil), nil
+	return scenario.ProfileResolverFunc(func(ctx context.Context, s scenario.SessionRef) (*scenario.Profile, error) {
+		return codingProfile(opts, opts.desktopDevice(ctx, s), nil), nil
 	})
 }
 
-// codingProfile keeps the v0.2 behaviour of always offering the coding tools on
-// the session's runner, even when it has none (the runner call then fails, as
-// before). Step 3 separates the primary computer from the user's device.
-func codingProfile(opts Options, extra []scenario.Tool) *scenario.Profile {
+// codingProfile offers the coding tools on the session's runner: its primary
+// computer, or the user's device when the runner is a desktop one. A session
+// without a runner keeps the v0.2 behaviour of being offered the primary tools
+// (calls then fail).
+func codingProfile(opts Options, device *scenario.Device, extra []scenario.Tool) *scenario.Profile {
+	if device != nil {
+		return coding.Profile(coding.Options{Device: device, WebSearch: opts.webSearch(), Extra: extra})
+	}
 	return coding.Profile(coding.Options{HasPrimary: true, WebSearch: opts.webSearch(), Extra: extra})
+}
+
+// onDevice moves a profile built for a primary computer onto the user's device:
+// its runner tools target the device under the same names, and it loses its
+// subagents, which only ever run on a primary computer.
+func onDevice(p *scenario.Profile, d *scenario.Device) *scenario.Profile {
+	tools := make([]scenario.Tool, 0, len(p.Tools))
+	for _, t := range p.Tools {
+		if t.Op == "agent.spawn" && t.Handler == nil {
+			continue
+		}
+		if t.Target == scenario.TargetPrimary {
+			t.Target = scenario.TargetDevice
+		}
+		tools = append(tools, t)
+	}
+	p.Tools, p.Subagents, p.Device = tools, nil, d
+	return p
 }
 
 // Resolver adapts v0.2 BotHooks to a ProfileResolver:
@@ -64,28 +125,32 @@ func codingProfile(opts Options, extra []scenario.Tool) *scenario.Profile {
 //     service tools;
 //   - SWE Bots get the coding profile plus the Bot's service tools.
 //
-// Bot tools are cut to the role's allowlist when the profile is built. Service
-// tools apply the role's approval overlay in Prepare and report the result as
-// their effect, so the engine does not apply Rules to them a second time.
+// Bot tools are cut to the role's allowlist when the profile is built, and the
+// role's approval rules become the profile's Rules. A session on a desktop
+// runner works on the user's device (see Options.desktopDevice).
 func Resolver(h BotHooks, opts Options) scenario.ProfileResolver {
 	return scenario.ProfileResolverFunc(func(ctx context.Context, s scenario.SessionRef) (*scenario.Profile, error) {
+		device := opts.desktopDevice(ctx, s)
 		prof, isBot := h.ResolveSessionBot(ctx, s.SessionID)
 		if !isBot {
-			p := codingProfile(opts, nil)
+			p := codingProfile(opts, device, nil)
 			p.Lifecycle = sessionLifecycle{h: h}
 			return p, nil
 		}
-		return botProfile(ctx, h, opts, s, prof), nil
+		return botProfile(ctx, h, opts, s, prof, device), nil
 	})
 }
 
-func botProfile(ctx context.Context, h BotHooks, opts Options, s scenario.SessionRef, prof BotRuntimeProfile) *scenario.Profile {
+func botProfile(ctx context.Context, h BotHooks, opts Options, s scenario.SessionRef, prof BotRuntimeProfile, device *scenario.Device) *scenario.Profile {
 	service := serviceTools(ctx, h, s, prof)
 	var p *scenario.Profile
 	if prof.EffectiveScenario() == ScenarioOffice {
 		p = officeProfile(opts, prof, service)
+		if device != nil {
+			p = onDevice(p, device)
+		}
 	} else {
-		p = codingProfile(opts, service)
+		p = codingProfile(opts, device, service)
 		p.Name = ProfileSWE
 		base := p.SystemPrompt
 		p.SystemPrompt = func(pc scenario.PromptContext) string {
@@ -104,6 +169,10 @@ func botProfile(ctx context.Context, h BotHooks, opts Options, s scenario.Sessio
 		AllowRules:         prof.AllowRules,
 		RequireRules:       prof.RequireRules,
 		ConfirmWhenTainted: true,
+	}
+	if p.Device != nil {
+		// v0.2 let a role's allow rules waive confirmations on the desktop too.
+		p.Device.AllowRules = append(p.Device.AllowRules, prof.AllowRules...)
 	}
 	p.Lifecycle = botLifecycle{sessionLifecycle: sessionLifecycle{h: h}, prof: prof}
 	return p
@@ -151,7 +220,7 @@ func officeProfile(opts Options, prof BotRuntimeProfile, service []scenario.Tool
 	}
 	// An office role that allowlists Agent keeps the coding subagents.
 	if _, ok := p.Tool("Agent"); ok {
-		p.Subagents = codingProfile(opts, nil).Subagents
+		p.Subagents = codingProfile(opts, nil, nil).Subagents
 	}
 	return p
 }
@@ -288,12 +357,26 @@ func (noUpdateTool) Execute(context.Context, scenario.ToolCall) (scenario.ToolRe
 // cloudTool runs a Bot service tool through PrepareBotCloudTool and
 // ExecuteBotCloudTool.
 //
-// Prepare folds the v0.2 verdict and the role overlay into the effect it
-// reports: none = runs, read-only; sandbox = runs, but not in plan mode;
-// external = needs confirmation. policy.Gate replaces this in step 3.
+// Prepare turns the v0.2 verdict into the effect policy.Gate decides on: allow
+// runs (none for read-only tools, sandbox otherwise, which a tainted turn
+// confirms), ask is external (the role's allow rules may waive it, except for
+// alwaysConfirm tools), deny is refused.
 type cloudTool struct {
 	h    BotHooks
 	prof BotRuntimeProfile
+}
+
+// readOnlyCloudTools never change anything, so they run in tainted turns and in
+// plan mode.
+var readOnlyCloudTools = map[string]bool{
+	ToolRepoList: true, ToolPRList: true, ToolPRFetch: true,
+	ToolSkillList: true, ToolSkillLoad: true, ToolCoderWorkspacesList: true, ToolVCoderTaskStatus: true,
+}
+
+// alwaysConfirm are the tools whose confirmation the role's allow rules never
+// waive.
+var alwaysConfirm = map[string]bool{
+	ToolSWEProposePR: true, ToolPRComment: true, ToolRequestTakeover: true, ToolScheduleCreate: true,
 }
 
 func (c cloudTool) Prepare(ctx context.Context, call scenario.ToolCall) (scenario.Preflight, error) {
@@ -310,31 +393,23 @@ func (c cloudTool) Prepare(ctx context.Context, call scenario.ToolCall) (scenari
 		verdict, reason, preview = policy.VerdictAsk, "tool execution requires confirmation: "+call.Name, nil
 	}
 
-	// A delegation never asks the user: it parks the turn until the colleague
-	// replies (Execute returns Suspend).
-	if call.Name == ToolSendMessage {
-		if verdict == policy.VerdictDeny {
-			return scenario.Preflight{}, &scenario.DeniedError{Reason: reason}
-		}
-		return scenario.Preflight{Effect: protocol.EffectSandbox, Reason: reason, Preview: preview}, nil
-	}
-
-	eval := ApplyBotApprovalOverlay(policy.Evaluation{Verdict: verdict, Reason: reason}, c.prof, call.Name, call.Arguments, call.Tainted)
-	switch eval.Verdict {
-	case policy.VerdictDeny:
-		return scenario.Preflight{}, &scenario.DeniedError{Reason: eval.Reason}
-	case policy.VerdictAsk:
-		pf := scenario.Preflight{Effect: protocol.EffectExternal, Reason: eval.Reason, Preview: preview}
+	switch {
+	case verdict == policy.VerdictDeny:
+		return scenario.Preflight{}, &scenario.DeniedError{Reason: reason}
+	case call.Name == ToolSendMessage:
+		// A delegation never asks the user, even in a tainted turn: it parks the
+		// turn until the colleague replies (Execute returns Suspend).
+		return scenario.Preflight{Effect: protocol.EffectNone, Reason: reason, Preview: preview}, nil
+	case verdict == policy.VerdictAsk:
+		pf := scenario.Preflight{Effect: protocol.EffectExternal, Reason: reason, Preview: preview, AlwaysConfirm: alwaysConfirm[call.Name]}
 		if call.Name == ToolRequestTakeover {
 			pf.GateKind = "takeover"
 		}
 		return pf, nil
+	case readOnlyCloudTools[call.Name]:
+		return scenario.Preflight{Effect: protocol.EffectNone, Preview: preview}, nil
 	}
-	effect := protocol.EffectSandbox
-	if policy.IsReadOnlyTool(call.Name) {
-		effect = protocol.EffectNone
-	}
-	return scenario.Preflight{Effect: effect, Preview: preview}, nil
+	return scenario.Preflight{Effect: protocol.EffectSandbox, Preview: preview}, nil
 }
 
 func (c cloudTool) Execute(ctx context.Context, call scenario.ToolCall) (scenario.ToolResult, error) {

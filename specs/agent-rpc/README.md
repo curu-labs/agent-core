@@ -28,19 +28,21 @@
 | `capability` | Runner 必须在注册时上报的能力；非 runner 工具为空 |
 | `since` | 起始协议版本 |
 | `effect` | `none` 只读；`sandbox` 只改 Runner 的工作区；`external` 影响沙箱外 |
-| `effect_escalation` | `require_rules`：调用命中岗位 `require_rules` 时按 `external` 处理（`bash.exec`） |
+| `effect_escalation` | `require_rules`：调用命中岗位 `require_rules` 时按 `external` 处理（`bash.exec`）；`sensitive_paths`：写 `.git/hooks`、`.git/config`、`.ssh/`、`*.env` 时按 `external` 处理（`fs.write`、`fs.edit`、`fs.write_raw`） |
+| `category` | 仅 runner 工具：`read`（读文件、搜索、读任务输出，即 effect=none 的那些）、`edit`（写文件）、`exec`（运行或停止命令、切换 worktree）。"我的电脑"的授权级别按它判断 |
 | `args` / `result` | 参数与返回的 JSON Schema |
 | `examples` | 黄金调用。runner 工具的样例带 `expect`，Rust 单测和 Go e2e 都会对真实 Runner 执行并校验 |
 
 ### 审批规则（effect）
 
-是否需要用户确认只看三件事：调用的 effect、Runner 是否 `sandboxed`、这一轮是否被污染（读入过外部不可信内容）。
+是否需要用户确认看三件事：调用在哪台电脑上、调用的 effect、这一轮是否被污染（读入过外部不可信内容）。实现为 `policy.Gate`，判定顺序：
 
-- `none`：不确认
-- `sandbox`：Runner `sandboxed=true` 时不确认；本机 Runner（`sandboxed=false`）要确认
-- `external`：要确认；岗位 `allow_rules` 可以放行，但被污染的回合不能放行
-
-实现为 `policy.EffectGate`；破坏性命令、受保护分支 push 等硬拦截先于它生效。这是会话主电脑（云端沙箱）和服务层工具的完整规则。用户自己的电脑（桌面 Runner，`sandboxed=false`）从 v0.3 起作为"我的电脑"连接器，由用户对设备的授权级别决定是否确认（见 `docs/design/v0.3-engine.md` 第 4 节，VBOT-43）。
+1. 硬拦截，任何情况都生效：破坏性命令、向受保护分支 push 或强推（PreToolUse hook 的拒绝在此之前）。
+2. plan 模式：只放行 effect=none 的调用；`plan.exit` 需确认；其余拒绝。
+3. 会话主电脑（云端沙箱）和服务层工具按 effect 判定（`policy.EffectGate`）：
+   - `none`、`sandbox`：不确认（Runner 实际上报 `sandboxed=false` 时，`sandbox` 也要确认）
+   - `external`：要确认；岗位 `allow_rules` 可以放行，但被污染的回合不能放行，命中 `require_rules` 的调用也不能放行
+4. 用户自己的电脑（桌面 Runner，`sandboxed=false`）从 v0.3 起作为"我的电脑"连接器，按用户对设备的授权级别和 `category` 判定（`policy.DeviceGate`，见 `docs/design/v0.3-engine.md` 第 4.3 节）。
 
 ## 版本协商
 

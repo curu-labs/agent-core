@@ -41,8 +41,8 @@ func TestModelSeesOnlyRunnerSupportedToolsAndWireIsCanonical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A read-only runner: no shell, no writes, no background tasks or worktrees.
-	rn := &capRunner{info: runner.RunnerInfo{Capabilities: []string{"fs.read", "search.glob", "search.grep"}, ProtocolVersion: "1.1"}}
+	// A read-only cloud runner: no shell, no writes, no background tasks or worktrees.
+	rn := &capRunner{info: runner.RunnerInfo{Capabilities: []string{"fs.read", "search.glob", "search.grep"}, ProtocolVersion: "1.1", Sandboxed: true}}
 
 	var offered []string
 	provider := llm.NewScriptedProvider(

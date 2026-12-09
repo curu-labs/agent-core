@@ -7,6 +7,7 @@
   "capability": "search.grep",
   "since": "1.0",
   "effect": "none",
+  "category": "read",
   "description": "Regex search over workspace file contents.",
   "args": {
     "type": "object",

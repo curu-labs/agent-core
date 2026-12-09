@@ -7,6 +7,7 @@
   "capability": "search.glob",
   "since": "1.0",
   "effect": "none",
+  "category": "read",
   "description": "List workspace files matching a glob pattern.",
   "args": {
     "type": "object",

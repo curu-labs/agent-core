@@ -8,6 +8,7 @@
   "since": "1.0",
   "effect": "sandbox",
   "effect_escalation": "require_rules",
+  "category": "exec",
   "description": "Run a shell command inside the workspace, streaming stdout/stderr via tool.stream. A command matching the role's require_rules counts as external.",
   "args": {
     "type": "object",

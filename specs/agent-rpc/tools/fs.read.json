@@ -7,6 +7,7 @@
   "capability": "fs.read",
   "since": "1.0",
   "effect": "none",
+  "category": "read",
   "description": "Read a UTF-8 text file inside the workspace, cat -n formatted.",
   "args": {
     "type": "object",

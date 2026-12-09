@@ -116,8 +116,8 @@ func (e *Engine) offeredTools(ctx context.Context, tools []scenario.Tool, primar
 
 // lookupTool finds the tool a model call names. A call may also use the canonical
 // or legacy catalogue name of an operation ("fs.read", "bash.exec"); it then runs
-// as the profile's tool for that operation on the primary computer, never on the
-// user's device.
+// as the profile's tool for that operation on the primary computer, or on the
+// user's device when the session has no primary computer.
 func lookupTool(tools []scenario.Tool, name string) (scenario.Tool, bool) {
 	for _, t := range tools {
 		if t.Spec.Name == name {
@@ -128,10 +128,20 @@ func lookupTool(tools []scenario.Tool, name string) (scenario.Tool, bool) {
 	if !ok || (name != c.Name && name != c.LegacyName) {
 		return scenario.Tool{}, false
 	}
-	for _, t := range tools {
-		if t.Op == c.Name && t.Handler == nil && t.Target != scenario.TargetDevice {
+	var onDevice *scenario.Tool
+	for i, t := range tools {
+		if t.Op != c.Name || t.Handler != nil {
+			continue
+		}
+		if t.Target != scenario.TargetDevice {
 			return t, true
 		}
+		if onDevice == nil {
+			onDevice = &tools[i]
+		}
+	}
+	if onDevice != nil {
+		return *onDevice, true
 	}
 	return scenario.Tool{}, false
 }
@@ -156,10 +166,12 @@ type sessionRuntime struct {
 	cancelStream  context.CancelFunc
 	cancelTool    context.CancelFunc
 	snapshotCache *protocol.WorkspaceSnapshotResult
-	// profile is the session's profile resolved for profileTurnID.
+	// profile is the session's profile resolved for profileTurnID, under the
+	// permission mode profileMode.
 	profile       *scenario.Profile
 	profileRef    scenario.SessionRef
 	profileTurnID string
+	profileMode   protocol.PermissionMode
 }
 
 type Config struct {
@@ -268,15 +280,33 @@ func (e *Engine) SetBotHooks(h BotHooks) {
 }
 
 // compatOptions let the built-in resolvers offer web search when a trusted
-// backend is configured.
+// backend is configured, and treat a session on a desktop runner as one without
+// a primary computer that works on the user's device.
 func (e *Engine) compatOptions() botcompat.Options {
-	return botcompat.Options{WebSearch: func() *llm.ToolSpec {
-		if ws := e.cfg.WebSearch; ws != nil && ws.Enabled() {
-			spec := ws.ToolSpec(time.Now())
-			return &spec
-		}
-		return nil
-	}}
+	return botcompat.Options{
+		WebSearch: func() *llm.ToolSpec {
+			if ws := e.cfg.WebSearch; ws != nil && ws.Enabled() {
+				spec := ws.ToolSpec(time.Now())
+				return &spec
+			}
+			return nil
+		},
+		RunnerSandboxed: func(ctx context.Context, runnerID string) (bool, bool) {
+			ip, ok := e.runners.(RunnerInfoProvider)
+			if !ok {
+				return false, false
+			}
+			info, ok := ip.RunnerInfo(ctx, runnerID)
+			return info.Sandboxed, ok
+		},
+		PermissionMode: func(ctx context.Context, sessionID string) protocol.PermissionMode {
+			meta, err := e.store.GetSession(ctx, sessionID)
+			if err != nil {
+				return protocol.PermissionModeDefault
+			}
+			return meta.PermissionMode
+		},
+	}
 }
 
 func (e *Engine) DefaultProvider() llm.Provider {
@@ -317,17 +347,19 @@ func (e *Engine) beginProfile(ctx context.Context, meta session.SessionMeta, tur
 	}
 	rt := e.getRuntime(meta.SessionID)
 	rt.mu.Lock()
-	rt.profile, rt.profileRef, rt.profileTurnID = p, ref, turnID
+	rt.profile, rt.profileRef, rt.profileTurnID, rt.profileMode = p, ref, turnID, meta.PermissionMode
 	rt.mu.Unlock()
 	return p, nil
 }
 
-// turnProfile returns the profile cached for the turn, resolving it on first use.
+// turnProfile returns the profile cached for the turn, resolving it on first use
+// and again when the session's permission mode changed since (a resolver may
+// derive the device grant from it).
 func (e *Engine) turnProfile(ctx context.Context, meta session.SessionMeta, turnID string) (*scenario.Profile, error) {
 	rt := e.getRuntime(meta.SessionID)
 	rt.mu.Lock()
 	p := rt.profile
-	cached := p != nil && rt.profileTurnID == turnID
+	cached := p != nil && rt.profileTurnID == turnID && rt.profileMode == meta.PermissionMode
 	rt.mu.Unlock()
 	if cached {
 		return p, nil
@@ -546,6 +578,9 @@ func (e *Engine) RespondApproval(ctx context.Context, p protocol.ApprovalRespond
 			tc := llm.ToolCall{ID: cp.GatedCall.ID, Name: cp.GatedCall.Name, Arguments: effectiveArgs}
 			tool, ok := lookupTool(prof.Tools, tc.Name)
 			if !ok {
+				if srvName, mcpTool, isMcp := ecosystem.ParseMcpToolName(tc.Name); isMcp {
+					return e.runGlobalMCPTool(turnCtx, meta, tc.ID, srvName, mcpTool, tc.Arguments), false
+				}
 				return errBlock(tc.ID, fmt.Sprintf("Tool %q is not available in this session.", tc.Name)), false
 			}
 			if tool.Handler != nil {
@@ -906,6 +941,9 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 		// Refresh session metadata in case permission_mode changed mid-turn (e.g. EnterPlanMode)
 		if latest, err := e.store.GetSession(bg, sessionID); err == nil {
 			meta = latest
+			if p, err := e.turnProfile(bg, meta, turnID); err == nil {
+				prof = p
+			}
 		}
 
 		if iter > 0 {
@@ -1326,13 +1364,91 @@ func (e *Engine) turnToolSpecs(ctx context.Context, prof *scenario.Profile, meta
 	return specs, mcpInstructions
 }
 
-// batchKey is what decides whether a call may run in a parallel batch: the
-// operation of a catalogue tool, the name of anything else.
-func batchKey(prof *scenario.Profile, tc llm.ToolCall) string {
-	if t, ok := lookupTool(prof.Tools, tc.Name); ok && t.Op != "" {
-		return t.Op
+// parallelSafe reports whether a call may run in a parallel batch: a runner
+// operation with effect none, a todo update or a read-only subagent, that the
+// gate lets run without confirmation.
+func (e *Engine) parallelSafe(ctx context.Context, prof *scenario.Profile, meta session.SessionMeta, tc llm.ToolCall) bool {
+	t, ok := lookupTool(prof.Tools, tc.Name)
+	if !ok || t.Handler != nil {
+		return false
 	}
-	return tc.Name
+	switch t.Op {
+	case opTodoWrite:
+	case opAgentSpawn:
+		if spawnEffect(prof, tc.Arguments) != protocol.EffectNone {
+			return false
+		}
+	default:
+		c, ok := protocol.Tools().Lookup(t.Op)
+		if !ok || c.Executor != protocol.ExecutorRunner || c.Effect != protocol.EffectNone {
+			return false
+		}
+	}
+	return e.gateCall(ctx, prof, meta, t, tc, nil).Verdict == policy.VerdictAllow
+}
+
+// spawnEffect is the effect of an agent.spawn call: none for a read-only
+// subagent, sandbox for one that may change the primary computer.
+func spawnEffect(prof *scenario.Profile, args json.RawMessage) protocol.ToolEffect {
+	var p struct {
+		SubagentType string `json:"subagent_type"`
+	}
+	_ = json.Unmarshal(args, &p)
+	if sa, ok := lookupSubagent(prof.Subagents, p.SubagentType); ok && sa.ReadOnly {
+		return protocol.EffectNone
+	}
+	return protocol.EffectSandbox
+}
+
+// gateCall decides a call by policy.Gate. tool is the zero Tool for a global
+// MCP tool; pf is the service tool's preflight.
+func (e *Engine) gateCall(ctx context.Context, prof *scenario.Profile, meta session.SessionMeta, tool scenario.Tool, tc llm.ToolCall, pf *scenario.Preflight) policy.Evaluation {
+	in := policy.GateInput{
+		Name:    tc.Name,
+		Op:      tool.Op,
+		Args:    tc.Arguments,
+		Rules:   prof.Rules,
+		Plan:    meta.PermissionMode == protocol.PermissionModePlan,
+		Tainted: e.isTainted(meta.SessionID),
+	}
+	if tool.Handler != nil {
+		in.Effect = scenario.ToolEffect(tool)
+		if pf != nil {
+			if pf.Effect != "" {
+				in.Effect = pf.Effect
+			}
+			in.Reason, in.AlwaysConfirm = pf.Reason, pf.AlwaysConfirm
+		}
+	}
+	if tool.Op == opAgentSpawn {
+		in.Effect = spawnEffect(prof, tc.Arguments)
+	}
+	switch tool.Target {
+	case scenario.TargetDevice:
+		in.Device = prof.Device
+		if in.Device == nil {
+			in.Device = &scenario.Device{Grant: scenario.GrantNever}
+		}
+		sessionID := meta.SessionID
+		in.SavedRule = func(key string) bool {
+			ok, _ := e.store.HasSessionRule(context.Background(), sessionID, key)
+			return ok
+		}
+	case scenario.TargetPrimary:
+		in.Unsandboxed = e.runnerUnsandboxed(ctx, meta.RunnerID)
+	}
+	return policy.Gate(in)
+}
+
+// runnerUnsandboxed reports whether runnerID is online and reported that it is
+// not a sandbox.
+func (e *Engine) runnerUnsandboxed(ctx context.Context, runnerID string) bool {
+	ip, ok := e.runners.(RunnerInfoProvider)
+	if !ok || runnerID == "" {
+		return false
+	}
+	info, ok := ip.RunnerInfo(ctx, runnerID)
+	return ok && !info.Sandboxed
 }
 
 func (e *Engine) executeToolBatch(
@@ -1350,16 +1466,9 @@ func (e *Engine) executeToolBatch(
 
 	allParallelSafe := len(calls) > 1
 	for _, c := range calls {
-		key := batchKey(prof, c)
-		if !policy.IsReadOnlyTool(key) && key != opAgentSpawn {
+		if !e.parallelSafe(ctx, prof, meta, c) {
 			allParallelSafe = false
 			break
-		}
-		if meta.PermissionMode == protocol.PermissionModePlan && key == opAgentSpawn {
-			if e.policy.Evaluate(meta.SessionID, meta.PermissionMode, opAgentSpawn, c.Arguments).Verdict != policy.VerdictAllow {
-				allParallelSafe = false
-				break
-			}
 		}
 	}
 
@@ -1466,6 +1575,9 @@ func (e *Engine) runOrCheckpointSingleTool(
 	tool, ok := lookupTool(prof.Tools, tc.Name)
 	if !ok {
 		if srvName, mcpTool, isMcp := ecosystem.ParseMcpToolName(tc.Name); isMcp {
+			if block, parked, gated := e.applyGate(prof, meta, turnID, iter, e.gateCall(ctx, prof, meta, scenario.Tool{}, tc, nil), gateApproval, nil, completedSoFar, tc, remaining); gated {
+				return block, parked
+			}
 			return e.runGlobalMCPTool(ctx, meta, callID, srvName, mcpTool, tc.Arguments), false
 		}
 		return errBlock(callID, fmt.Sprintf("Tool %q is not available in this session.", tc.Name)), false
@@ -1516,13 +1628,6 @@ func (e *Engine) runOrCheckpointSingleTool(
 
 	case opWaitFor:
 		return e.registerWait(prof, meta, turnID, tc), false
-
-	case opAgentSpawn:
-		eval := e.policy.Evaluate(meta.SessionID, meta.PermissionMode, op, tc.Arguments)
-		if eval.Verdict == policy.VerdictDeny {
-			return errBlock(callID, "Permission denied: "+eval.Reason), false
-		}
-		return e.runSubagentSync(ctx, prof, meta, turnID, callID, tc.Arguments), false
 	}
 
 	// Validate a web search locally before prompting the user or touching the network.
@@ -1538,59 +1643,41 @@ func (e *Engine) runOrCheckpointSingleTool(
 		preview = &p
 	}
 
-	// Policy, durable session rules, then the profile's rules.
-	isTainted := e.isTainted(meta.SessionID)
-	eval := e.policy.Evaluate(meta.SessionID, meta.PermissionMode, op, tc.Arguments)
-	if !isTainted && eval.Verdict == policy.VerdictAsk && eval.RuleKey != "" {
-		if allowed, _ := e.store.HasSessionRule(bg, meta.SessionID, eval.RuleKey); allowed {
-			eval.Verdict = policy.VerdictAllow
-		}
-	}
-	eval = applyRules(eval, prof.Rules, tc.Name, tc.Arguments, isTainted, policy.IsReadOnlyTool(op))
-
-	switch eval.Verdict {
-	case policy.VerdictDeny:
-		_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "tool_denied", map[string]any{
-			"tool_call_id": callID,
-			"tool_name":    tc.Name,
-			"reason":       eval.Reason,
-		})
-		return errBlock(callID, "Permission denied: "+eval.Reason), false
-	case policy.VerdictAsk:
-		return e.openGate(prof, meta, turnID, iter, gateApproval, eval.RuleKey, eval.Reason, preview, completedSoFar, tc, remaining)
+	eval := e.gateCall(ctx, prof, meta, tool, tc, nil)
+	if block, parked, gated := e.applyGate(prof, meta, turnID, iter, eval, gateApproval, preview, completedSoFar, tc, remaining); gated {
+		return block, parked
 	}
 	return e.executeOp(ctx, prof, meta, turnID, tool, tc, false), false
 }
 
-// applyRules lays a profile's approval rules over the policy verdict of a
-// catalogue operation: a require rule asks, an allow rule waives a confirmation
-// outside tainted turns, and ConfirmWhenTainted asks for anything not read-only
-// in a tainted turn.
-func applyRules(eval policy.Evaluation, r scenario.Rules, name string, args json.RawMessage, tainted, readOnly bool) policy.Evaluation {
-	if eval.Verdict == policy.VerdictDeny {
-		return eval
+// applyGate acts on a gate decision: a denial becomes an error result, a
+// confirmation parks the turn on a pending item of kind. gated is false when the
+// call may run.
+func (e *Engine) applyGate(
+	prof *scenario.Profile,
+	meta session.SessionMeta,
+	turnID string,
+	iter int,
+	eval policy.Evaluation,
+	kind string,
+	preview any,
+	completedSoFar []session.ContentBlock,
+	tc llm.ToolCall,
+	remaining []llm.ToolCall,
+) (block session.ContentBlock, parked, gated bool) {
+	switch eval.Verdict {
+	case policy.VerdictAllow:
+		return session.ContentBlock{}, false, false
+	case policy.VerdictAsk:
+		block, parked = e.openGate(prof, meta, turnID, iter, kind, eval.RuleKey, eval.Reason, preview, completedSoFar, tc, remaining)
+		return block, parked, true
 	}
-	haystack := name + " " + string(args)
-	if pat, ok := r.Requires(haystack); ok {
-		return policy.Evaluation{
-			Verdict: policy.VerdictAsk,
-			Reason:  "Matched role approval rule: " + pat,
-			RuleKey: eval.RuleKey,
-		}
-	}
-	if !tainted && eval.Verdict == policy.VerdictAsk {
-		if _, ok := r.Allows(haystack); ok {
-			eval.Verdict = policy.VerdictAllow
-			return eval
-		}
-	}
-	if tainted && r.ConfirmWhenTainted && !readOnly && eval.Verdict == policy.VerdictAllow {
-		return policy.Evaluation{
-			Verdict: policy.VerdictAsk,
-			Reason:  "Turn ingested external untrusted content (tainted); write/exec requires explicit confirmation",
-		}
-	}
-	return eval
+	_, _ = e.store.AppendEvent(context.Background(), meta.SessionID, turnID, "tool_denied", map[string]any{
+		"tool_call_id": tc.ID,
+		"tool_name":    tc.Name,
+		"reason":       eval.Reason,
+	})
+	return errBlock(tc.ID, "Permission denied: "+eval.Reason), false, true
 }
 
 // runGlobalMCPTool runs a tool of the deployment-wide MCP manager.
@@ -1638,19 +1725,13 @@ func (e *Engine) runServiceTool(
 		}
 		return errBlock(tc.ID, err.Error()), false
 	}
-	effect := pf.Effect
-	if effect == "" {
-		effect = scenario.ToolEffect(tool)
+	kind := gateApproval
+	if pf.GateKind == gateTakeover {
+		kind = gateTakeover
 	}
-	if meta.PermissionMode == protocol.PermissionModePlan && effect != protocol.EffectNone {
-		return errBlock(tc.ID, "mutating cloud/MCP tool execution is disabled in Plan Mode"), false
-	}
-	if effect == protocol.EffectExternal {
-		kind := pf.GateKind
-		if kind != gateTakeover {
-			kind = gateApproval
-		}
-		return e.openGate(prof, meta, turnID, iter, kind, "cloud:"+tc.Name, pf.Reason, pf.Preview, completedSoFar, tc, remaining)
+	eval := e.gateCall(ctx, prof, meta, tool, tc, &pf)
+	if block, parked, gated := e.applyGate(prof, meta, turnID, iter, eval, kind, pf.Preview, completedSoFar, tc, remaining); gated {
+		return block, parked
 	}
 	return e.executeService(ctx, prof, meta, turnID, iter, tool, tc, pf.Reason, pf.Preview, completedSoFar, remaining)
 }
@@ -1810,6 +1891,8 @@ func (e *Engine) notifyGate(prof *scenario.Profile, meta session.SessionMeta, tu
 // when the user confirmed it.
 func (e *Engine) executeOp(ctx context.Context, prof *scenario.Profile, meta session.SessionMeta, turnID string, tool scenario.Tool, tc llm.ToolCall, approved bool) session.ContentBlock {
 	switch tool.Op {
+	case opAgentSpawn:
+		return e.runSubagentSync(ctx, prof, meta, turnID, tc.ID, tc.Arguments)
 	case opPlanExit:
 		_ = e.store.UpdatePermissionMode(context.Background(), meta.SessionID, protocol.PermissionModeDefault)
 		msg := "Exited Plan Mode."
@@ -2077,12 +2160,24 @@ func (e *Engine) runSubagentSync(ctx context.Context, prof *scenario.Profile, pa
 				subResults = append(subResults, errBlock(tc.ID, "tool "+tc.Name+" is not available in "+def.Type+" subagent"))
 				continue
 			}
-			if def.ReadOnly && !policy.IsReadOnlyTool(t.Op) {
-				ev := e.policy.Evaluate(subSess.SessionID, protocol.PermissionModePlan, t.Op, tc.Arguments)
-				if ev.Verdict != policy.VerdictAllow {
-					subResults = append(subResults, errBlock(tc.ID, "read-only subagent cannot run mutating tool: "+tc.Name))
-					continue
-				}
+			// The subagent's calls pass the same gate as the main agent's. It cannot
+			// ask the user, so a call that needs confirmation goes back to the parent.
+			ev := policy.Gate(policy.GateInput{
+				Name:        tc.Name,
+				Op:          t.Op,
+				Args:        tc.Arguments,
+				Rules:       prof.Rules,
+				Plan:        def.ReadOnly || parentMeta.PermissionMode == protocol.PermissionModePlan,
+				Tainted:     e.isTainted(parentMeta.SessionID),
+				Unsandboxed: e.runnerUnsandboxed(bg, parentMeta.RunnerID),
+			})
+			switch ev.Verdict {
+			case policy.VerdictDeny:
+				subResults = append(subResults, errBlock(tc.ID, "Permission denied: "+ev.Reason))
+				continue
+			case policy.VerdictAsk:
+				subResults = append(subResults, errBlock(tc.ID, "This step needs the user's confirmation ("+ev.Reason+"). Do not retry it here; report it so the main agent can run it."))
+				continue
 			}
 			subResults = append(subResults, e.dispatchApprovedRunnerTool(ctx, subSess, parentTurnID, tc, parentMeta.RunnerID, t.Op))
 		}

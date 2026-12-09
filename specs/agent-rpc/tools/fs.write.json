@@ -7,6 +7,8 @@
   "capability": "fs.write",
   "since": "1.0",
   "effect": "sandbox",
+  "effect_escalation": "sensitive_paths",
+  "category": "edit",
   "description": "Create or overwrite a text file inside the workspace.",
   "args": {
     "type": "object",

@@ -32,6 +32,25 @@ const (
 	EffectExternal ToolEffect = "external" // reaches outside the sandbox
 )
 
+// ToolCategory classifies a runner operation for the user's device grant
+// (docs/design/v0.3-engine.md §4.3).
+type ToolCategory string
+
+const (
+	CategoryRead ToolCategory = "read" // reads files or task output
+	CategoryEdit ToolCategory = "edit" // writes files
+	CategoryExec ToolCategory = "exec" // runs or stops commands, switches worktrees
+)
+
+// Effect escalations a contract may declare.
+const (
+	// EscalateRequireRules: a call matching one of the role's require_rules is external.
+	EscalateRequireRules = "require_rules"
+	// EscalateSensitivePaths: a write to a sensitive path (git hooks and config,
+	// .ssh, .env files) is external.
+	EscalateSensitivePaths = "sensitive_paths"
+)
+
 // ToolExpectation is what a runner must return for a ToolExample.
 type ToolExpectation struct {
 	Status         ToolStatus `json:"status"`
@@ -69,21 +88,41 @@ type ToolContract struct {
 	Capability string     `json:"capability"`
 	Since      string     `json:"since"`
 	Effect     ToolEffect `json:"effect"`
-	// EffectEscalation "require_rules" makes a call external when it matches one of
-	// the role's require_rules (bash.exec).
-	EffectEscalation string          `json:"effect_escalation,omitempty"`
-	Description      string          `json:"description"`
-	Args             json.RawMessage `json:"args"`
-	Result           json.RawMessage `json:"result"`
-	Examples         []ToolExample   `json:"examples"`
+	// EffectEscalation makes some calls external: "require_rules" those matching
+	// one of the role's require_rules (bash.exec), "sensitive_paths" writes to a
+	// sensitive path (fs.write, fs.edit).
+	EffectEscalation string `json:"effect_escalation,omitempty"`
+	// Category of a runner operation, which the user's device grant decides on.
+	Category    ToolCategory    `json:"category,omitempty"`
+	Description string          `json:"description"`
+	Args        json.RawMessage `json:"args"`
+	Result      json.RawMessage `json:"result"`
+	Examples    []ToolExample   `json:"examples"`
 }
 
-// EffectFor resolves the effect of a concrete call. For tools with the
-// "require_rules" escalation, a call whose command (or raw arguments) matches one
-// of requireRules is external; invalid patterns are ignored.
+// EffectFor resolves the effect of a concrete call. With the "require_rules"
+// escalation a call whose command (or raw arguments) matches one of requireRules
+// is external; invalid patterns are ignored. With "sensitive_paths" a write to a
+// sensitive path is external.
 func (c ToolContract) EffectFor(args json.RawMessage, requireRules []string) ToolEffect {
-	if c.EffectEscalation != "require_rules" || len(requireRules) == 0 {
-		return c.Effect
+	switch c.EffectEscalation {
+	case EscalateRequireRules:
+		if _, ok := MatchRequireRule(args, requireRules); ok {
+			return EffectExternal
+		}
+	case EscalateSensitivePaths:
+		if _, ok := SensitivePath(args); ok {
+			return EffectExternal
+		}
+	}
+	return c.Effect
+}
+
+// MatchRequireRule returns the first of requireRules matching a call's command,
+// or its raw arguments when it has no command.
+func MatchRequireRule(args json.RawMessage, requireRules []string) (string, bool) {
+	if len(requireRules) == 0 {
+		return "", false
 	}
 	haystack := string(args)
 	var parsed struct {
@@ -94,10 +133,35 @@ func (c ToolContract) EffectFor(args json.RawMessage, requireRules []string) Too
 	}
 	for _, pat := range requireRules {
 		if re, err := regexp.Compile(pat); err == nil && re.MatchString(haystack) {
-			return EffectExternal
+			return pat, true
 		}
 	}
-	return c.Effect
+	return "", false
+}
+
+// SensitivePath reports the normalised target of a file write when it is
+// sensitive: a git hook or the git config, anything under .ssh, or an .env file.
+func SensitivePath(args json.RawMessage) (string, bool) {
+	var p struct {
+		FilePath string `json:"file_path"`
+		Path     string `json:"path"`
+	}
+	_ = json.Unmarshal(args, &p)
+	target := p.FilePath
+	if target == "" {
+		target = p.Path
+	}
+	norm := strings.ReplaceAll(strings.TrimSpace(target), "\\", "/")
+	if norm == "" {
+		return "", false
+	}
+	if strings.Contains(norm, ".git/hooks") ||
+		norm == ".git/config" || strings.HasSuffix(norm, "/.git/config") ||
+		strings.HasPrefix(norm, ".ssh/") || strings.Contains(norm, "/.ssh/") ||
+		strings.HasSuffix(norm, ".env") {
+		return norm, true
+	}
+	return "", false
 }
 
 // ToolCatalog indexes the contracts by canonical, model and legacy name.
@@ -197,8 +261,25 @@ func (t ToolContract) validate() error {
 	default:
 		return fmt.Errorf("unknown effect %q", t.Effect)
 	}
-	if t.EffectEscalation != "" && t.EffectEscalation != "require_rules" {
+	switch t.EffectEscalation {
+	case "", EscalateRequireRules, EscalateSensitivePaths:
+	default:
 		return fmt.Errorf("unknown effect_escalation %q", t.EffectEscalation)
+	}
+	switch t.Category {
+	case CategoryRead, CategoryEdit, CategoryExec:
+		if t.Executor != ExecutorRunner {
+			return fmt.Errorf("category only applies to runner tools")
+		}
+		if (t.Category == CategoryRead) != (t.Effect == EffectNone) {
+			return fmt.Errorf("category %s does not fit effect %s", t.Category, t.Effect)
+		}
+	case "":
+		if t.Executor == ExecutorRunner {
+			return fmt.Errorf("runner tool %s needs a category (read, edit or exec)", t.Name)
+		}
+	default:
+		return fmt.Errorf("unknown category %q", t.Category)
 	}
 	if _, _, err := ParseProtocolVersion(t.Since); err != nil {
 		return fmt.Errorf("since: %w", err)

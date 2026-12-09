@@ -8,6 +8,7 @@
   "capability": "worktree",
   "since": "1.1",
   "effect": "sandbox",
+  "category": "exec",
   "description": "Return the session to the primary workspace root unless the worktree is locked.",
   "args": {
     "type": "object",

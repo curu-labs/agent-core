@@ -221,6 +221,49 @@ func TestEffectFor(t *testing.T) {
 	if web.Effect != EffectExternal {
 		t.Errorf("web.search must be external")
 	}
+
+	for _, name := range []string{"Write", "Edit", "fs.write_raw"} {
+		w, _ := c.Lookup(name)
+		for path, want := range map[string]ToolEffect{
+			"src/main.go":             EffectSandbox,
+			".git/hooks/pre-commit":   EffectExternal,
+			".git/config":             EffectExternal,
+			"repo/.git/config":        EffectExternal,
+			".ssh/authorized_keys":    EffectExternal,
+			"/home/u/.ssh/id_ed25519": EffectExternal,
+			"deploy/.env":             EffectExternal,
+			`config\prod.env`:         EffectExternal,
+			"docs/environment.md":     EffectSandbox,
+		} {
+			args, _ := json.Marshal(map[string]string{"file_path": path})
+			if got := w.EffectFor(args, nil); got != want {
+				t.Errorf("%s %s: effect=%s want %s", name, path, got, want)
+			}
+		}
+	}
+}
+
+// Runner operations carry the category the device grant decides on; read is
+// exactly the effect-none ones.
+func TestToolCategories(t *testing.T) {
+	want := map[string]ToolCategory{
+		"fs.read": CategoryRead, "fs.read_raw": CategoryRead, "search.glob": CategoryRead,
+		"search.grep": CategoryRead, "bash.task_output": CategoryRead,
+		"fs.write": CategoryEdit, "fs.write_raw": CategoryEdit, "fs.edit": CategoryEdit,
+		"bash.exec": CategoryExec, "bash.task_stop": CategoryExec,
+		"worktree.enter": CategoryExec, "worktree.exit": CategoryExec,
+	}
+	for _, tc := range Tools().All() {
+		if tc.Executor != ExecutorRunner {
+			if tc.Category != "" {
+				t.Errorf("%s: %s tool has category %s", tc.Name, tc.Executor, tc.Category)
+			}
+			continue
+		}
+		if tc.Category != want[tc.Name] {
+			t.Errorf("%s: category %q want %q", tc.Name, tc.Category, want[tc.Name])
+		}
+	}
 }
 
 func TestProtocolNegotiation(t *testing.T) {

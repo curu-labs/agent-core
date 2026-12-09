@@ -395,7 +395,7 @@ func TestLifecycleCallbacks(t *testing.T) {
 		prov := llm.NewScriptedProvider(
 			func(req llm.StreamRequest) (llm.StreamResult, error) {
 				return llm.StreamResult{
-					ToolCalls: []llm.ToolCall{{ID: "c1", Name: "Shell", Arguments: json.RawMessage(`{"command":"make"}`)}},
+					ToolCalls: []llm.ToolCall{{ID: "c1", Name: "Shell", Arguments: json.RawMessage(`{"command":"make deploy"}`)}},
 					Usage:     llm.Usage{InputTokens: 10, OutputTokens: 2},
 				}, nil
 			},
@@ -405,7 +405,11 @@ func TestLifecycleCallbacks(t *testing.T) {
 		)
 		run := &recordingRunner{}
 		shell := scenario.Tool{Spec: llm.ToolSpec{Name: "Shell"}, Op: "bash.exec", Target: scenario.TargetPrimary}
-		h := newProfileHarness(t, protocol.PermissionModeDefault, run, prov, testProfile(lc, shell))
+		// A command on the primary computer runs unconfirmed unless a role rule
+		// requires confirmation.
+		prof := testProfile(lc, shell)
+		prof.Rules.RequireRules = []string{`make deploy`}
+		h := newProfileHarness(t, protocol.PermissionModeDefault, run, prov, prof)
 		h.submit("build")
 		evt := h.waitFor("approval_requested")
 		var req struct {

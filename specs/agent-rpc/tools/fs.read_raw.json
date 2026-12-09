@@ -5,6 +5,7 @@
   "capability": "fs.read",
   "since": "1.0",
   "effect": "none",
+  "category": "read",
   "description": "Read any file inside the workspace as base64 (10 MiB limit). Used by services, never exposed to the model.",
   "args": {
     "type": "object",

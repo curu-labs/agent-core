@@ -1,11 +1,8 @@
 package loop
 
 import (
-	"encoding/json"
-
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop/botcompat"
-	"github.com/curu-labs/agent-core/policy"
 )
 
 // The v0.2 Bot API, forwarded to loop/botcompat so existing callers keep
@@ -134,9 +131,4 @@ func IsToolPermittedForBot(toolName string, prof BotRuntimeProfile) bool {
 // Deprecated: use botcompat.IsForgeCloudTool.
 func IsForgeCloudTool(toolName string) bool {
 	return botcompat.IsForgeCloudTool(toolName)
-}
-
-// Deprecated: use botcompat.ApplyBotApprovalOverlay.
-func ApplyBotApprovalOverlay(eval policy.Evaluation, prof BotRuntimeProfile, toolName string, rawArgs json.RawMessage, tainted bool) policy.Evaluation {
-	return botcompat.ApplyBotApprovalOverlay(eval, prof, toolName, rawArgs, tainted)
 }

@@ -8,6 +8,7 @@
   "capability": "bash.background",
   "since": "1.1",
   "effect": "sandbox",
+  "category": "exec",
   "description": "Terminate a background task started by bash.exec.",
   "args": {
     "type": "object",

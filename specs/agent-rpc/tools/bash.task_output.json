@@ -8,6 +8,7 @@
   "capability": "bash.background",
   "since": "1.1",
   "effect": "none",
+  "category": "read",
   "description": "Read output and completion status of a background task started by bash.exec.",
   "args": {
     "type": "object",

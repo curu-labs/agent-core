@@ -7,6 +7,8 @@
   "capability": "fs.edit",
   "since": "1.0",
   "effect": "sandbox",
+  "effect_escalation": "sensitive_paths",
+  "category": "edit",
   "description": "Exact string replacement in a file previously read in the same session.",
   "args": {
     "type": "object",

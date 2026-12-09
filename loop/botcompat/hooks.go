@@ -8,7 +8,6 @@ package botcompat
 import (
 	"context"
 	"encoding/json"
-	"regexp"
 	"strings"
 
 	"github.com/curu-labs/agent-core/llm"
@@ -529,39 +528,4 @@ func IsForgeCloudTool(toolName string) bool {
 	default:
 		return false
 	}
-}
-
-func ApplyBotApprovalOverlay(eval policy.Evaluation, prof BotRuntimeProfile, toolName string, rawArgs json.RawMessage, tainted bool) policy.Evaluation {
-	if eval.Verdict == policy.VerdictDeny || toolName == ToolSendMessage {
-		return eval
-	}
-	haystack := toolName + " " + string(rawArgs)
-	for _, pat := range prof.RequireRules {
-		if re, err := regexp.Compile(pat); err == nil && re.MatchString(haystack) {
-			return policy.Evaluation{
-				Verdict: policy.VerdictAsk,
-				Reason:  "Matched Bot role approval rule: " + pat,
-				RuleKey: eval.RuleKey,
-			}
-		}
-	}
-	if !tainted && eval.Verdict == policy.VerdictAsk &&
-		toolName != ToolSWEProposePR &&
-		toolName != ToolPRComment &&
-		toolName != ToolRequestTakeover &&
-		toolName != ToolScheduleCreate {
-		for _, pat := range prof.AllowRules {
-			if re, err := regexp.Compile(pat); err == nil && re.MatchString(haystack) {
-				eval.Verdict = policy.VerdictAllow
-				return eval
-			}
-		}
-	}
-	if tainted && !policy.IsReadOnlyTool(toolName) && eval.Verdict == policy.VerdictAllow {
-		return policy.Evaluation{
-			Verdict: policy.VerdictAsk,
-			Reason:  "Turn ingested external untrusted content (tainted); write/exec requires explicit confirmation",
-		}
-	}
-	return eval
 }
