@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -292,5 +293,72 @@ func TestGatewayBearerAuthAndDefaultModelFallback(t *testing.T) {
 	}
 	if !strings.Contains(gotBody, `"model":"claude-haiku-5.5"`) {
 		t.Fatalf("expected empty model normalized to the default claude-haiku-5.5, got %s", gotBody)
+	}
+}
+
+// Anthropic's input_tokens leaves out the cached prompt; Usage.InputTokens is the
+// whole prompt, as for Chat Completions.
+func TestAnthropicUsageIncludesCachedPrompt(t *testing.T) {
+	sseStream := strings.Join([]string{
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":50,"cache_read_input_tokens":900,"cache_creation_input_tokens":40}}}`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+		``,
+	}, "\n")
+	p := NewAnthropicProvider("https://mock.anthropic.local", "k")
+	p.Client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(sseStream))}, nil
+	})}
+	res, err := p.StreamTurn(context.Background(), StreamRequest{Model: "claude-haiku-5.5"}, StreamCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Usage{InputTokens: 990, CacheReadTokens: 900, OutputTokens: 3}); res.Usage != want {
+		t.Fatalf("usage = %+v, want %+v", res.Usage, want)
+	}
+}
+
+// Both providers ask for the catalogue's output budget unless the request sets
+// one; models outside the catalogue get defaultMaxOutputTokens.
+func TestProvidersSendTheCatalogueOutputBudget(t *testing.T) {
+	sent := func(p Provider, client **http.Client, req StreamRequest) int {
+		t.Helper()
+		var maxTok int
+		*client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var body struct {
+				MaxTokens int `json:"max_tokens"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			maxTok = body.MaxTokens
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: [DONE]\n"))}, nil
+		})}
+		_, _ = p.StreamTurn(context.Background(), req, StreamCallbacks{})
+		return maxTok
+	}
+	anth := NewAnthropicProvider("https://a.local", "k")
+	oai := NewOpenAICompatibleProvider("https://o.local", "k")
+	cases := []struct {
+		req  StreamRequest
+		want int
+	}{
+		{StreamRequest{Model: "claude-sonnet-5.5"}, 128_000},
+		{StreamRequest{}, 32_000}, // DefaultModel, haiku
+		{StreamRequest{Model: "some-other-model"}, defaultMaxOutputTokens},
+		{StreamRequest{Model: "claude-opus-5.5", MaxTokens: 100}, 100},
+	}
+	for _, c := range cases {
+		if got := sent(anth, &anth.Client, c.req); got != c.want {
+			t.Errorf("anthropic %+v: max_tokens = %d, want %d", c.req, got, c.want)
+		}
+		if got := sent(oai, &oai.Client, c.req); got != c.want {
+			t.Errorf("openai %+v: max_tokens = %d, want %d", c.req, got, c.want)
+		}
+	}
+}
+
+func TestOpenAICompatibleProviderDefaultsToOpenAI(t *testing.T) {
+	if got := NewOpenAICompatibleProvider(" ", "k").BaseURL; got != "https://api.openai.com" {
+		t.Fatalf("BaseURL = %q", got)
 	}
 }

@@ -20,7 +20,7 @@ import (
 
 const (
 	AnthropicDefaultWebSearchBaseURL = "https://api.anthropic.com"
-	AnthropicDefaultWebSearchModel   = "claude-sonnet-4-6"
+	AnthropicDefaultWebSearchModel   = llm.DefaultModel
 	BraveWebSearchEndpoint           = "https://api.search.brave.com/res/v1/web/search"
 
 	anthropicWebSearchTimeout  = 90 * time.Second

@@ -25,10 +25,21 @@ type ToolCall struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
+// Usage is the token count of one model call. InputTokens is the whole prompt,
+// its cached part included; CacheReadTokens is the part served from the cache.
 type Usage struct {
 	InputTokens     int `json:"input_tokens"`
 	CacheReadTokens int `json:"cache_read_tokens,omitempty"`
 	OutputTokens    int `json:"output_tokens"`
+}
+
+// anthropicUsage is the usage object of a Messages stream event. input_tokens
+// there excludes the cached part of the prompt, which comes separately.
+type anthropicUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
 }
 
 type StreamRequest struct {
@@ -99,6 +110,21 @@ func resolveGatewayModel(_ string, model string) string {
 		return DefaultModel
 	}
 	return model
+}
+
+// defaultMaxOutputTokens is the output budget for models outside the catalogue.
+const defaultMaxOutputTokens = 8192
+
+// maxOutputTokens is the request's budget, else the catalogue default for the
+// model, else defaultMaxOutputTokens.
+func maxOutputTokens(req StreamRequest) int {
+	if req.MaxTokens > 0 {
+		return req.MaxTokens
+	}
+	if m, ok := LookupModel(resolveGatewayModel("", req.Model)); ok && m.MaxOutputTokens > 0 {
+		return m.MaxOutputTokens
+	}
+	return defaultMaxOutputTokens
 }
 
 func NewAnthropicProvider(baseURL, apiKey string) *AnthropicProvider {
@@ -185,10 +211,7 @@ func SanitizeEntriesForModel(entries []session.Entry) []session.Entry {
 }
 
 func (p *AnthropicProvider) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCallbacks) (StreamResult, error) {
-	maxTok := req.MaxTokens
-	if maxTok <= 0 {
-		maxTok = 8192
-	}
+	maxTok := maxOutputTokens(req)
 
 	sanitized := SanitizeEntriesForModel(req.Messages)
 	var wireMsgs []map[string]any
@@ -347,16 +370,18 @@ func (p *AnthropicProvider) StreamTurn(ctx context.Context, req StreamRequest, c
 				StopReason  string `json:"stop_reason"`
 			} `json:"delta"`
 			Message struct {
-				Usage Usage `json:"usage"`
+				Usage anthropicUsage `json:"usage"`
 			} `json:"message"`
-			Usage Usage `json:"usage"`
+			Usage anthropicUsage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &evt); err != nil {
 			continue
 		}
 		switch evt.Type {
 		case "message_start":
-			out.Usage.InputTokens += evt.Message.Usage.InputTokens
+			u := evt.Message.Usage
+			out.Usage.InputTokens += u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+			out.Usage.CacheReadTokens += u.CacheReadInputTokens
 		case "content_block_start":
 			if evt.ContentBlock.Type == "tool_use" {
 				activeTools[evt.Index] = &partialTool{
@@ -436,7 +461,12 @@ type OpenAICompatibleProvider struct {
 	Client  *http.Client
 }
 
+// NewOpenAICompatibleProvider builds a Chat Completions provider. An empty base
+// URL means the public OpenAI API, as an empty Anthropic one means Anthropic's.
 func NewOpenAICompatibleProvider(baseURL, apiKey string) *OpenAICompatibleProvider {
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = "https://api.openai.com"
+	}
 	return &OpenAICompatibleProvider{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
@@ -542,6 +572,7 @@ func (p *OpenAICompatibleProvider) StreamTurn(ctx context.Context, req StreamReq
 
 	bodyMap := map[string]any{
 		"model":          resolveGatewayModel(p.BaseURL, req.Model),
+		"max_tokens":     maxOutputTokens(req),
 		"stream":         true,
 		"stream_options": map[string]any{"include_usage": true},
 		"messages":       msgs,
