@@ -164,7 +164,7 @@ type sessionRuntime struct {
 	taintedTurn   bool
 	cancelTurn    context.CancelFunc
 	cancelStream  context.CancelCauseFunc
-	cancelTool    context.CancelFunc
+	cancelTool    context.CancelCauseFunc
 	snapshotCache *protocol.WorkspaceSnapshotResult
 	// profile is the session's profile resolved for profileTurnID, under the
 	// permission mode profileMode.
@@ -707,7 +707,7 @@ func (e *Engine) preemptForUrgentSteering(sessionID string) {
 		streamCancel(errUrgentSteering)
 	}
 	if toolCancel != nil {
-		time.AfterFunc(1*time.Second, toolCancel)
+		time.AfterFunc(1*time.Second, func() { toolCancel(errUrgentSteering) })
 	}
 }
 
@@ -2274,7 +2274,7 @@ func (e *Engine) dispatchApprovedRunnerTool(ctx context.Context, meta session.Se
 		"arguments":    tc.Arguments,
 	})
 
-	toolCtx, cancelTool := context.WithCancel(ctx)
+	toolCtx, cancelTool := context.WithCancelCause(ctx)
 	rt := e.getRuntime(meta.SessionID)
 	rt.mu.Lock()
 	rt.cancelTool = cancelTool
@@ -2300,10 +2300,12 @@ func (e *Engine) dispatchApprovedRunnerTool(ctx context.Context, meta session.Se
 	rt.mu.Lock()
 	rt.cancelTool = nil
 	rt.mu.Unlock()
-	cancelTool()
+	// Read the cause before cancelling: a tool error must not pass as preemption.
+	preempted := errors.Is(context.Cause(toolCtx), errUrgentSteering)
+	cancelTool(nil)
 
 	if err != nil {
-		if ctx.Err() == nil && toolCtx.Err() != nil {
+		if ctx.Err() == nil && preempted {
 			msg := "Foreground tool interrupted after 1s grace period to handle urgent user steering (`now`); resume or inspect background state after addressing the user's new instruction."
 			_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "tool_finished", map[string]any{
 				"execution_id": execID,

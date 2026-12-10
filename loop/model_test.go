@@ -13,6 +13,7 @@ import (
 	"github.com/curu-labs/agent-core/loop/botcompat"
 	"github.com/curu-labs/agent-core/profiles/coding"
 	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/scenario"
 	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
@@ -213,6 +214,78 @@ func TestUrgentSteeringCutsTheStream(t *testing.T) {
 	if retries := eventsOf(t, h, "model_retry"); len(retries) != 0 {
 		t.Fatalf("a cut stream was retried: %d", len(retries))
 	}
+}
+
+// errRunner fails every tool call, or blocks until cancelled when block is set.
+type errRunner struct {
+	recordingRunner
+	block   bool
+	started chan struct{}
+}
+
+func (r *errRunner) ExecuteTool(ctx context.Context, _ string, _ protocol.ToolExecuteParams, _ runner.StreamCallback) (protocol.ToolExecuteResult, error) {
+	if !r.block {
+		return protocol.ToolExecuteResult{}, errors.New("runner connection lost")
+	}
+	close(r.started)
+	<-ctx.Done()
+	return protocol.ToolExecuteResult{}, ctx.Err()
+}
+
+// A failed tool call used to be reported as preempted by urgent steering, since
+// the tool context was cancelled before the check, hiding the real error.
+func TestToolErrorIsNotReportedAsPreemption(t *testing.T) {
+	var log modelLog
+	prov := steps(&log,
+		func(context.Context, llm.StreamCallbacks) (llm.StreamResult, error) {
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call("c1", "MyRead", `{"file_path":"a"}`)}}, nil
+		},
+		reply("done", llm.Usage{}),
+	)
+	prof := testProfile(nil, scenario.Tool{Spec: llm.ToolSpec{Name: "MyRead"}, Op: "fs.read", Target: scenario.TargetPrimary})
+	h := newProfileHarness(t, protocol.PermissionModeDefault, &errRunner{}, prov, prof)
+	h.submit("read")
+	h.waitFor("turn_completed")
+	fin := toolFinished(t, h)
+	if len(fin) != 1 || fin[0].Status != "error" || !strings.Contains(fin[0].Error, "runner connection lost") {
+		t.Fatalf("tool_finished = %+v, want the runner error", fin)
+	}
+}
+
+// Urgent steering still interrupts a blocking tool after the grace period.
+func TestUrgentSteeringPreemptsABlockingTool(t *testing.T) {
+	var log modelLog
+	prov := steps(&log,
+		func(context.Context, llm.StreamCallbacks) (llm.StreamResult, error) {
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call("c1", "MyRead", `{"file_path":"a"}`)}}, nil
+		},
+		reply("done", llm.Usage{}),
+	)
+	run := &errRunner{block: true, started: make(chan struct{})}
+	prof := testProfile(nil, scenario.Tool{Spec: llm.ToolSpec{Name: "MyRead"}, Op: "fs.read", Target: scenario.TargetPrimary})
+	h := newProfileHarness(t, protocol.PermissionModeDefault, run, prov, prof)
+	h.submit("read")
+	<-run.started
+	h.eng.NotifyUrgentSteering(h.sid)
+	h.waitFor("turn_completed")
+	if fin := toolFinished(t, h); len(fin) != 1 || fin[0].Status != "preempted" {
+		t.Fatalf("tool_finished = %+v, want preempted", fin)
+	}
+}
+
+type finishedTool struct{ Status, Error string }
+
+func toolFinished(t *testing.T, h *profileHarness) []finishedTool {
+	t.Helper()
+	var out []finishedTool
+	for _, e := range eventsOf(t, h, "tool_finished") {
+		var f finishedTool
+		if err := json.Unmarshal(e.Payload, &f); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // fixedModels is a ModelResolver that records its calls.
