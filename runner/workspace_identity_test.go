@@ -82,6 +82,7 @@ func TestDevOrgUserTokenBindsRunnerOwnerWithoutJWTSecret(t *testing.T) {
 	}, &result); err != nil {
 		t.Fatalf("runner.register failed: %v", err)
 	}
+	waitPublished(t, ctx, hub, "desktop-local-dev")
 
 	caller := tenant.Principal{OrgID: "acme", UserID: "local-user"}
 	if err := hub.AuthorizeRunnerAccess(ctx, caller, "desktop-local-dev"); err != nil {

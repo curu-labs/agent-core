@@ -38,6 +38,16 @@ func dialHub(t *testing.T, hub *Hub, onCall func(method string, params json.RawM
 	return peer, ctx
 }
 
+// waitPublished waits for the hub to publish a runner. The hub publishes it
+// only after the register response is written, so the response can reach the
+// test first.
+func waitPublished(t *testing.T, ctx context.Context, hub *Hub, runnerID string) {
+	t.Helper()
+	if err := hub.WaitForRunner(ctx, runnerID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRegisterRejectsUnsupportedProtocolMajor(t *testing.T) {
 	hub := NewHub("")
 	peer, ctx := dialHub(t, hub, nil)
@@ -66,6 +76,7 @@ func TestRegisterNegotiatesVersionAndSandbox(t *testing.T) {
 	}, &res); err != nil {
 		t.Fatal(err)
 	}
+	waitPublished(t, ctx, hub, "new")
 	if res.ServerVersion != protocol.CoreVersion || res.ProtocolVersion != protocol.ProtocolVersion {
 		t.Fatalf("register result: %+v", res)
 	}
@@ -92,6 +103,7 @@ func TestLegacyRegisterGetsLegacyResponse(t *testing.T) {
 	if strings.Contains(string(raw), "protocol_version") {
 		t.Fatalf("1.0 runner must not get protocol_version: %s", raw)
 	}
+	waitPublished(t, ctx, hub, "old")
 	info, _ := hub.RunnerInfo(ctx, "old")
 	if info.ProtocolVersion != protocol.LegacyProtocolVersion || info.Sandboxed {
 		t.Fatalf("legacy desktop runner: %+v", info)
@@ -152,6 +164,7 @@ func TestExecuteToolSendsCanonicalAndRefusesMissingCapability(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
+	waitPublished(t, ctx, hub, "r")
 	for in, want := range map[string]string{"Read": "fs.read", "TaskOutput": "bash.task_output"} {
 		if _, err := hub.ExecuteTool(ctx, "r", protocol.ToolExecuteParams{ToolName: in, Arguments: json.RawMessage(`{}`)}, nil); err != nil {
 			t.Fatal(err)
