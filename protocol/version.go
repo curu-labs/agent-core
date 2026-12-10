@@ -10,7 +10,7 @@ import (
 // CoreVersion is the agent-core release this module belongs to. It is reported to
 // runners as `server_version` and must equal [workspace.package].version in
 // crates/Cargo.toml (enforced by TestCoreVersionMatchesCrates).
-const CoreVersion = "0.2.1"
+const CoreVersion = "0.3.0"
 
 // ProtocolVersion is the agent-rpc wire protocol spoken by this release.
 //
