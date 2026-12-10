@@ -22,7 +22,7 @@ import (
 
 const (
 	AnthropicDefaultWebSearchBaseURL = "https://api.anthropic.com"
-	AnthropicDefaultWebSearchModel   = "claude-haiku-5.5"
+	AnthropicDefaultWebSearchModel   = "claude-haiku-4-5"
 	BraveWebSearchEndpoint           = "https://api.search.brave.com/res/v1/web/search"
 
 	anthropicWebSearchTimeout  = 90 * time.Second
@@ -83,11 +83,36 @@ var secretQueryRules = []struct {
 
 var domainSyntaxRE = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`)
 
-func IsWebSearchEnvEnabled(getenv func(string) string) bool {
+// WebSearchEnvOptions resolves WebSearch settings from explicit flags and
+// environment variables, allowing downstream deployments to supply their own
+// product prefix(es) without hardcoding product env names in agent-core.
+type WebSearchEnvOptions struct {
+	Backend     string
+	BaseURL     string
+	Model       string
+	MaxResults  int
+	EnvPrefixes []string
+	Getenv      func(string) string
+}
+
+func lookupPrefixedWebSearchEnv(getenv func(string) string, prefixes []string, suffix string) string {
+	for _, p := range prefixes {
+		p = strings.TrimSuffix(strings.ToUpper(strings.TrimSpace(p)), "_")
+		if p == "" {
+			continue
+		}
+		if v := strings.TrimSpace(getenv(p + "_WEBSEARCH_" + suffix)); v != "" {
+			return v
+		}
+	}
+	return strings.TrimSpace(getenv("WEBSEARCH_" + suffix))
+}
+
+func IsWebSearchEnvEnabled(getenv func(string) string, prefixes ...string) bool {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	raw := strings.ToLower(strings.TrimSpace(getenv("VCODER_WEBSEARCH_ENABLED")))
+	raw := strings.ToLower(lookupPrefixedWebSearchEnv(getenv, prefixes, "ENABLED"))
 	switch raw {
 	case "false", "0", "no", "off":
 		return false
@@ -96,53 +121,54 @@ func IsWebSearchEnvEnabled(getenv func(string) string) bool {
 	}
 }
 
-// NewWebSearchFromEnv resolves trusted Anthropic Messages WebSearch or Brave Search settings from flags/env.
-// Mirrors `packages/agent-core/src/settings/resolvedSettings.ts`: fail-closed when no trusted credential exists.
+// NewWebSearchFromEnv resolves trusted Anthropic Messages WebSearch or Brave Search
+// settings using vendor-neutral WEBSEARCH_* and standard provider variables.
 func NewWebSearchFromEnv(backendFlag, baseURLFlag, modelFlag string, maxResults int, getenv func(string) string) *WebSearchManager {
+	return NewWebSearchFromEnvOptions(WebSearchEnvOptions{
+		Backend:    backendFlag,
+		BaseURL:    baseURLFlag,
+		Model:      modelFlag,
+		MaxResults: maxResults,
+		Getenv:     getenv,
+	})
+}
+
+// NewWebSearchFromEnvOptions resolves WebSearch settings with optional deployment prefixes.
+func NewWebSearchFromEnvOptions(opts WebSearchEnvOptions) *WebSearchManager {
+	getenv := opts.Getenv
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	if !IsWebSearchEnvEnabled(getenv) {
+	if !IsWebSearchEnvEnabled(getenv, opts.EnvPrefixes...) {
 		return nil
 	}
 
-	backend := WebSearchBackend(strings.ToLower(strings.TrimSpace(backendFlag)))
-	baseURL := strings.TrimSpace(baseURLFlag)
+	backend := WebSearchBackend(strings.ToLower(strings.TrimSpace(opts.Backend)))
+	baseURL := strings.TrimSpace(opts.BaseURL)
 	if baseURL == "" {
-		baseURL = strings.TrimSpace(getenv("VBOT_WEBSEARCH_BASE_URL"))
-	}
-	if baseURL == "" {
-		baseURL = strings.TrimSpace(getenv("VCODER_WEBSEARCH_BASE_URL"))
+		baseURL = lookupPrefixedWebSearchEnv(getenv, opts.EnvPrefixes, "BASE_URL")
 	}
 	if baseURL == "" {
 		baseURL = AnthropicDefaultWebSearchBaseURL
 	}
-	model := strings.TrimSpace(modelFlag)
+	model := strings.TrimSpace(opts.Model)
 	if model == "" {
-		model = strings.TrimSpace(getenv("VBOT_WEBSEARCH_MODEL"))
-	}
-	if model == "" {
-		model = strings.TrimSpace(getenv("VCODER_WEBSEARCH_MODEL"))
+		model = lookupPrefixedWebSearchEnv(getenv, opts.EnvPrefixes, "MODEL")
 	}
 	if model == "" {
 		model = AnthropicDefaultWebSearchModel
 	}
 
-	wsAuthTok := strings.TrimSpace(getenv("VBOT_WEBSEARCH_AUTH_TOKEN"))
-	if wsAuthTok == "" {
-		wsAuthTok = strings.TrimSpace(getenv("VCODER_WEBSEARCH_AUTH_TOKEN"))
-	}
+	wsAuthTok := lookupPrefixedWebSearchEnv(getenv, opts.EnvPrefixes, "AUTH_TOKEN")
 	if wsAuthTok == "" {
 		wsAuthTok = strings.TrimSpace(getenv("ANTHROPIC_AUTH_TOKEN"))
 	}
-	wsAPIKey := strings.TrimSpace(getenv("VBOT_WEBSEARCH_API_KEY"))
-	if wsAPIKey == "" {
-		wsAPIKey = strings.TrimSpace(getenv("VCODER_WEBSEARCH_API_KEY"))
-	}
+	wsAPIKey := lookupPrefixedWebSearchEnv(getenv, opts.EnvPrefixes, "API_KEY")
 	if wsAPIKey == "" {
 		wsAPIKey = strings.TrimSpace(getenv("ANTHROPIC_API_KEY"))
 	}
 	braveKey := strings.TrimSpace(getenv("BRAVE_SEARCH_API_KEY"))
+	maxResults := opts.MaxResults
 
 	switch backend {
 	case WebSearchBrave:

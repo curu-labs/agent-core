@@ -172,7 +172,7 @@ func (m *MemoryStore) ListSessions(_ context.Context, p tenant.Principal, limit 
 		}
 		sum := SessionSummary{
 			SessionID:      rec.meta.SessionID,
-			Title:          "New Chat",
+			Title:          "",
 			RunnerID:       rec.meta.RunnerID,
 			Model:          rec.meta.Model,
 			PermissionMode: rec.meta.PermissionMode,

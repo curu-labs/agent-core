@@ -283,7 +283,10 @@ pub fn collect_workspace_snapshot(
     let root = guard.root();
 
     let vcoder_md = if params.include_vcoder_md {
-        read_first_existing(root, &["VCODER.md", ".vcoder/VCODER.md", "CLAUDE.md"])
+        read_first_existing(
+            root,
+            &["AGENTS.md", "VCODER.md", ".vcoder/VCODER.md", "CLAUDE.md"],
+        )
     } else {
         None
     };
@@ -373,42 +376,45 @@ fn read_first_existing(root: &Path, candidates: &[&str]) -> Option<String> {
 }
 
 fn discover_workspace_skills(guard: &WorkspaceGuard) -> Vec<SkillSummary> {
-    let skills_dir = guard.root().join(".vcoder/skills");
-    if !skills_dir.is_dir() {
-        return Vec::new();
-    }
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(&skills_dir) else {
-        return Vec::new();
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let skill_md = if path.is_dir() {
-            path.join("SKILL.md")
-        } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
-            path.clone()
-        } else {
-            continue;
-        };
-        if !skill_md.is_file() {
+    let mut seen = std::collections::HashSet::new();
+    for rel_dir in &[".agents/skills", ".vcoder/skills"] {
+        let skills_dir = guard.root().join(rel_dir);
+        if !skills_dir.is_dir() {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&skill_md) else {
+        let Ok(entries) = fs::read_dir(&skills_dir) else {
             continue;
         };
-        let default_name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "skill".to_string());
-        let (name, description, user_invocable) = parse_skill_frontmatter(&raw, &default_name);
-        if !user_invocable {
-            continue;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let skill_md = if path.is_dir() {
+                path.join("SKILL.md")
+            } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
+                path.clone()
+            } else {
+                continue;
+            };
+            if !skill_md.is_file() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&skill_md) else {
+                continue;
+            };
+            let default_name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "skill".to_string());
+            let (name, description, user_invocable) = parse_skill_frontmatter(&raw, &default_name);
+            if !user_invocable || !seen.insert(name.clone()) {
+                continue;
+            }
+            out.push(SkillSummary {
+                name,
+                description,
+                relative_path: guard.relative_display(&skill_md),
+            });
         }
-        out.push(SkillSummary {
-            name,
-            description,
-            relative_path: guard.relative_display(&skill_md),
-        });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out

@@ -239,6 +239,10 @@ func TestGateReasons(t *testing.T) {
 		{GateInput{Name: "WebSearch", Op: "web.search"}, "WebSearch reaches outside the sandbox and requires confirmation"},
 		{GateInput{Name: "local__bash", Op: "bash.exec", Args: cmd("make test"), Device: askDev}, "shell command on the user's computer requires confirmation: make test"},
 		{GateInput{Name: "WebSearch", Op: "web.search", Tainted: true}, taintedReason},
+		{GateInput{Name: "Bash", Op: "bash.exec", Args: cmd("git -C subrepo push origin main")}, defaultProtectedPushReason},
+		{GateInput{Name: "Bash", Op: "bash.exec", Args: cmd("git push origin release"), Rules: scenario.Rules{ProtectedBranches: []string{"release"}, ProtectedPushReason: "custom pr tool required"}}, "custom pr tool required"},
+		{GateInput{Name: "Bash", Op: "bash.exec", Args: cmd("curl https://internal"), Rules: scenario.Rules{DenyRules: []string{`https://internal`}}}, "blocked by scenario deny rule: https://internal"},
+		{GateInput{Name: "Write", Op: "fs.write", Args: file("deploy/secrets.yaml"), Rules: scenario.Rules{SensitivePaths: []string{`secrets\.yaml$`}}}, "modifying sensitive configuration file requires confirmation: deploy/secrets.yaml"},
 	} {
 		if got := Gate(tc.in).Reason; got != tc.want {
 			t.Errorf("%s: reason %q want %q", fmt.Sprint(tc.in.Name), got, tc.want)

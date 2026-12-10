@@ -19,16 +19,10 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use vcoder_protocol::{SandboxPolicy, StreamChannel};
 
-/// Secret environment variables scrubbed from child processes to prevent prompt-injection
-/// exfiltration (aligned with VCoder `toolHost.ts` `CI_SUBPROCESS_SCRUB` + dynamic loader vars).
+/// Explicit environment variables scrubbed from child processes to prevent
+/// prompt-injection exfiltration and dynamic-linker hijacking, complemented by
+/// suffix-based secret matching in `is_secret_env_key`.
 const SCRUBBED_ENV_KEYS: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "VBOT_API_KEY",
-    "VBOT_AUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "VCODER_OAUTH_TOKEN",
-    "VCODER_MASTER_KEY",
     "GITHUB_COPILOT_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
@@ -43,6 +37,36 @@ const SCRUBBED_ENV_KEYS: &[&str] = &[
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
 ];
+
+const SCRUBBED_ENV_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_AUTH_TOKEN",
+    "_OAUTH_TOKEN",
+    "_ACCESS_TOKEN",
+    "_SESSION_TOKEN",
+    "_REFRESH_TOKEN",
+    "_MASTER_KEY",
+    "_PRIVATE_KEY",
+    "_CLIENT_SECRET",
+    "_SECRET_KEY",
+    "_SERVICE_TOKEN",
+    "_JWT_SECRET",
+    "_WEBHOOK_SECRET",
+];
+
+fn is_secret_env_key(key: &str, extra: &[String]) -> bool {
+    if key.starts_with("INPUT_") {
+        return true;
+    }
+    if SCRUBBED_ENV_KEYS.iter().any(|s| s.eq_ignore_ascii_case(key)) {
+        return true;
+    }
+    if extra.iter().any(|s| s.eq_ignore_ascii_case(key)) {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    SCRUBBED_ENV_SUFFIXES.iter().any(|suf| upper.ends_with(suf))
+}
 
 const ZSH_DANGEROUS_BUILTINS: &[&str] = &[
     "zmodload", "emulate", "sysopen", "sysread", "syswrite", "sysseek", "zpty", "ztcp", "zsocket",
@@ -267,12 +291,16 @@ fn is_destructive_root_wipe(unquoted: &str) -> bool {
 }
 
 pub fn build_scrubbed_env() -> HashMap<String, String> {
+    let extra: Vec<String> = std::env::var("AGENT_SCRUB_ENV_KEYS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
     let mut env_map = HashMap::new();
     for (k, v) in std::env::vars() {
-        if SCRUBBED_ENV_KEYS.iter().any(|s| s.eq_ignore_ascii_case(&k)) {
-            continue;
-        }
-        if k.starts_with("INPUT_") {
+        if k == "AGENT_SCRUB_ENV_KEYS" || is_secret_env_key(&k, &extra) {
             continue;
         }
         env_map.insert(k, v);
@@ -537,11 +565,11 @@ mod tests {
     #[test]
     fn streams_output_and_enforces_cancellation() {
         let ws = TempDir::new().unwrap();
-        std::env::set_var("VBOT_API_KEY", "should_never_leak_123");
+        std::env::set_var("CUSTOM_PROVIDER_API_KEY", "should_never_leak_123");
 
         let mut chunks = Vec::new();
         let res = execute_bash_controlled(
-            "printf 'line1\\n'; echo \"key=$VBOT_API_KEY\"",
+            "printf 'line1\\n'; echo \"key=$CUSTOM_PROVIDER_API_KEY\"",
             ws.path(),
             Duration::from_secs(5),
             &SandboxPolicy::default(),

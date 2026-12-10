@@ -53,8 +53,12 @@ const opPlanExit = "plan.exit"
 // A call matching one of the role's require_rules is external, and allow rules
 // never waive it.
 func Gate(in GateInput) Evaluation {
-	if ev, blocked := hardBlock(in.Op, in.Args); blocked {
+	if ev, blocked := hardBlock(in.Op, in.Args, in.Rules); blocked {
 		return ev
+	}
+	haystack := in.Name + " " + string(in.Args)
+	if denied, isDenied := in.Rules.Denies(haystack); isDenied {
+		return Evaluation{Verdict: VerdictDeny, Reason: "blocked by scenario deny rule: " + denied}
 	}
 	if in.Op == opPlanExit {
 		return Evaluation{Verdict: VerdictAsk, Reason: "implementation plan ready for user sign-off"}
@@ -69,7 +73,6 @@ func Gate(in GateInput) Evaluation {
 			effect = c.EffectFor(in.Args, in.Rules.RequireRules)
 		}
 	}
-	haystack := in.Name + " " + string(in.Args)
 	required, isRequired := in.Rules.Requires(haystack)
 	if !isRequired && inCatalog && c.EffectEscalation == protocol.EscalateRequireRules {
 		required, isRequired = protocol.MatchRequireRule(in.Args, in.Rules.RequireRules)
@@ -78,8 +81,15 @@ func Gate(in GateInput) Evaluation {
 	var isSensitive bool
 	if inCatalog && c.EffectEscalation == protocol.EscalateSensitivePaths {
 		sensitive, isSensitive = protocol.SensitivePath(in.Args)
+		if !isSensitive && len(in.Rules.SensitivePaths) > 0 {
+			if p := filePathOf(in.Args); p != "" {
+				if _, ok := protocol.MatchAnyPattern(in.Rules.SensitivePaths, p); ok {
+					sensitive, isSensitive = p, true
+				}
+			}
+		}
 	}
-	if isRequired {
+	if isRequired || isSensitive {
 		effect = protocol.EffectExternal
 	}
 

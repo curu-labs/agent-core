@@ -145,16 +145,33 @@ func (d *Device) Usable() bool {
 // "<tool name> <arguments>". Invalid patterns never match. policy.Gate applies
 // them to every call: catalogue operations, service tools and MCP tools.
 type Rules struct {
+	// DenyRules hard-deny matching calls regardless of device grant or allow rules.
+	DenyRules []string
 	// AllowRules waive confirmation for external effects, except in tainted turns
 	// and for calls a require rule matches.
 	AllowRules []string
 	// RequireRules make the calls they match external, so they always need
 	// confirmation (on the user's device too, whatever the grant).
 	RequireRules []string
+	// ProtectedBranches overrides the git branches protected from direct git push
+	// when non-empty (defaults to main, master, production, prod).
+	ProtectedBranches []string
+	// ProtectedPushReason overrides the denial message when a protected git push or
+	// force-push is blocked (allowing scenarios with a PR service tool to guide the
+	// model without hardcoding product tool names in core policy).
+	ProtectedPushReason string
+	// SensitivePaths appends scenario-specific regular expressions matched against
+	// fs.write / fs.edit target paths to escalate them to external confirmation.
+	SensitivePaths []string
 	// ConfirmWhenTainted also confirms sandbox-effect calls (writes and commands
 	// on the primary computer, service tools that change something) in a tainted
 	// turn. Bot roles set it; the office VM holds the user's own accounts.
 	ConfirmWhenTainted bool
+}
+
+// Denies returns the first deny rule matching haystack.
+func (r Rules) Denies(haystack string) (string, bool) {
+	return protocol.MatchAnyPattern(r.DenyRules, haystack)
 }
 
 // Allows returns the first allow rule matching haystack.

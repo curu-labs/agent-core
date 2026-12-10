@@ -32,13 +32,26 @@ func TestAnthropicWebSearchSSEAndEnvResolution(t *testing.T) {
 
 	// Kill switch disables WebSearch even when token is present
 	disabled := NewWebSearchFromEnv("", "", "", 0, func(k string) string {
-		if k == "VCODER_WEBSEARCH_ENABLED" {
+		if k == "WEBSEARCH_ENABLED" {
 			return "false"
 		}
 		return env[k]
 	})
 	if disabled != nil {
-		t.Fatal("expected VCODER_WEBSEARCH_ENABLED=false to return nil manager")
+		t.Fatal("expected WEBSEARCH_ENABLED=false to return nil manager")
+	}
+
+	prefixedDisabled := NewWebSearchFromEnvOptions(WebSearchEnvOptions{
+		EnvPrefixes: []string{"MYAPP"},
+		Getenv: func(k string) string {
+			if k == "MYAPP_WEBSEARCH_ENABLED" {
+				return "0"
+			}
+			return env[k]
+		},
+	})
+	if prefixedDisabled != nil {
+		t.Fatal("expected MYAPP_WEBSEARCH_ENABLED=0 to return nil manager")
 	}
 
 	// Outbound secret filter blocks leaked API keys before touching network

@@ -4,7 +4,7 @@ The shared agent runtime engine, wire contract, and reusable tool/executor libra
 
 | Path | Language | Contents |
 | :--- | :--- | :--- |
-| `/` (Go module `github.com/curu-labs/agent-core`) | Go | Pure turn engine (`loop`, `scenario`, `policy`, `llm`, `session`, `runner`, `cluster`) + opt-in shared profiles, ecosystem tools, and storage/bus adapters |
+| `/` (Go module `github.com/curu-labs/agent-core`) | Go | Pure turn engine (`loop`, `scenario`, `policy`, `llm`, `session`, `runner`, `cluster`) + opt-in shared `profiles/coding` and `ecosystem` tool extensions (zero SQL/Redis code or drivers) |
 | `crates/` | Rust | `vcoder-runner` tool executor and its crates (`vcoder-protocol`, `vcoder-fs`, `vcoder-search`, `vcoder-pty`, `vcoder-sandbox`) |
 | `specs/agent-rpc/` | JSON / Markdown | Wire contract between the Go brain and the Rust executor: the tool catalogue (`tools/*.json`) and `golden_vectors.json`, verified by contract tests on both sides |
 
@@ -26,8 +26,10 @@ Consumers:
    - `llm` carries zero hardcoded commercial model IDs or currency pricing; deployments inject `DefaultModel` and a hot-reloadable `*llm.ModelCatalog`.
    - `runner.Hub` authenticates via the `tenant.TokenVerifier` interface and `loop.Engine` enforces optional rate caps via `tenant.QuotaLimiter` (`NoopLimiter` by default).
    - Every non-runner capability — including Web Search (`ecosystem.WebSearchManager.Tool`) and MCP servers (`ecosystem.McpManager.Tools`) — enters the engine as a standard `scenario.Tool` (`scenario.ToolHandler`), undergoing uniform `policy.Gate` checks and patched-argument re-validation.
-2. **Batteries-Included Shared Extensions & Drivers**:
-   - Because multiple downstream services share common capabilities, `agent-core` ships opt-in reusable subpackages (`profiles/coding`, `ecosystem`, `session/sqlite`, `session/postgres`, `cluster/redis`, and default HS256/token-bucket implementations in `tenant`) that sit cleanly **on top of** the core interfaces without polluting the engine dependency graph.
+2. **Pluggable Persistence & Cluster Transport Owned by Consumers**:
+   - `agent-core` contains **zero** SQLite, PostgreSQL, or Redis packages and **zero** database/cache drivers in `go.mod` (only `uuid` and `gorilla/websocket`).
+   - Business services own their own database connections, schemas, and cluster transports, implementing `session.Store`, `cluster.EventBus`, and `cluster.RunnerDirectory` (or using `session.MemoryStore` / `cluster.MemoryEventBus` for embedded and test runtimes).
+   - Optional reusable tool extensions (`profiles/coding`, `ecosystem`) sit cleanly **on top of** the core `scenario` interfaces without polluting the engine dependency graph.
 
 ### Core Engine Packages
 
@@ -45,16 +47,12 @@ Consumers:
 | `cluster` | Driver-free multi-pod coordination interfaces and in-memory implementations (`RunnerDirectory`, `EventBus`, `SequenceAdvancer`) |
 | `tenant` | `Principal` identity context, `TokenVerifier` (`TokenVerifierFunc`) and `QuotaLimiter` (`NoopLimiter`) interfaces, plus reusable HS256 `Authenticator` and token-bucket `Limiter` |
 
-### Shared Reusable Extensions & Drivers (Opt-In)
+### Shared Reusable Extensions (Opt-In)
 
 | Package | Responsibility |
 | :--- | :--- |
 | `profiles/coding` | Shared software-engineering (`coding`) profile: coding prompts (brand-configurable via `Options.Identity`), `ToolSpecs`, `Explore`/`Plan`/`general-purpose` subagents, task reminders, and optional `WebSearch` / `MCP` wiring |
 | `ecosystem` | Shared pluggable tools and hooks: `McpManager` (`Tools()`, enterprise server policy), `WebSearchManager` (`Tool()`), `HookRegistry` (`scenario.HookSource`), `AuditSink` (`scenario.AuditRecorder`) |
-| `session/sqlstore` | Generic `database/sql` session store engine shared by SQL dialect adapters |
-| `session/sqlite` | Opt-in SQLite session store adapter (`modernc.org/sqlite`) |
-| `session/postgres` | Opt-in PostgreSQL session store adapter (`jackc/pgx/v5`) |
-| `cluster/redis` | Opt-in Redis Streams / RESP multi-pod coordination adapter |
 
 ## Using It
 
