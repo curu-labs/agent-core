@@ -6,21 +6,33 @@ import (
 	"github.com/curu-labs/agent-core/llm"
 )
 
-// ModelResolver picks the fixed model for a session's main loop and compaction.
-// The model never changes within a turn.
+// ModelResolver picks the model for a session's main loop and for compaction.
+// The engine asks once per turn (again when a turn resumes on another pod), so
+// the model never changes within a turn. A nil provider means the engine's
+// default provider; an empty model means SessionRef.Model, then
+// llm.DefaultModel. An error fails the turn (Main) or the compaction (Compact).
 type ModelResolver interface {
 	Main(ctx context.Context, s SessionRef) (llm.Provider, string, error)
 	Compact(ctx context.Context, s SessionRef) (llm.Provider, string, error)
 }
 
-// Subagent difficulty hints the model may pass to agent.spawn.
+// Subagent difficulty hints the model may pass to agent.spawn; they match the
+// catalogue tiers (llm.Model.Tier).
 const (
 	DifficultyLight    = "light"
 	DifficultyStandard = "standard"
 	DifficultyHeavy    = "heavy"
 )
 
-// SubagentRouter picks a model once, when a subagent starts.
+// ValidDifficulty reports whether d is one of the Difficulty* constants.
+func ValidDifficulty(d string) bool {
+	return d == DifficultyLight || d == DifficultyStandard || d == DifficultyHeavy
+}
+
+// SubagentRouter picks a subagent's model once, when it starts; the subagent
+// keeps it to the end. A profile without one gets TierRouter. A nil
+// Route.Provider or empty Route.Model falls back to the parent turn's. An error
+// fails the agent.spawn call, and the parent agent sees it as the tool result.
 type SubagentRouter interface {
 	Route(ctx context.Context, r SubagentRequest) (Route, error)
 }
@@ -32,12 +44,49 @@ type SubagentRequest struct {
 	Difficulty string // one of the Difficulty* constants, or empty
 	// ParentStuck is set when the stuck detector has flagged the parent turn.
 	ParentStuck bool
+	// ParentModel is the parent turn's model.
+	ParentModel string
+	// UserProvider is set when the parent runs on a provider the ModelResolver
+	// supplied (e.g. the user's own key) rather than the engine's default one.
+	UserProvider bool
 }
 
-// Route is the router's decision.
+// Route is the router's decision. Tier and Reason are reported with the
+// subagent's usage.
 type Route struct {
 	Provider llm.Provider
 	Model    string
 	Tier     string
 	Reason   string
+}
+
+// TierRouter is the default SubagentRouter. It runs a subagent on the catalogue
+// model of its difficulty (llm.ModelForTier): light, and no difficulty at all,
+// on claude-haiku-5.5; standard on claude-sonnet-5.5; heavy on claude-opus-5.5.
+// A stuck parent moves the subagent up one tier. A parent on a user's own
+// provider keeps its model, since that provider may not serve the catalogue.
+type TierRouter struct{}
+
+func (TierRouter) Route(_ context.Context, r SubagentRequest) (Route, error) {
+	if r.UserProvider {
+		return Route{Reason: "parent runs on the user's own provider"}, nil
+	}
+	tier, reason := r.Difficulty, "difficulty "+r.Difficulty
+	if !ValidDifficulty(tier) {
+		tier, reason = DifficultyLight, "no difficulty given"
+	}
+	if r.ParentStuck {
+		switch tier {
+		case DifficultyLight:
+			tier = DifficultyStandard
+		case DifficultyStandard:
+			tier = DifficultyHeavy
+		}
+		reason += ", raised for a stuck parent"
+	}
+	m, ok := llm.ModelForTier(tier)
+	if !ok {
+		return Route{Reason: "no catalogue model for tier " + tier}, nil
+	}
+	return Route{Model: m.ID, Tier: tier, Reason: reason}, nil
 }

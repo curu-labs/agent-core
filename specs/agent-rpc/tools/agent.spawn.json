@@ -25,6 +25,15 @@
       },
       "prompt": {
         "type": "string"
+      },
+      "difficulty": {
+        "type": "string",
+        "enum": [
+          "light",
+          "standard",
+          "heavy"
+        ],
+        "description": "Optional hint that picks the subagent's model (light, the default, runs on claude-haiku-5.5)."
       }
     },
     "required": [

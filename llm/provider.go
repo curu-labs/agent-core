@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -98,7 +96,7 @@ type AnthropicProvider struct {
 
 func resolveGatewayModel(_ string, model string) string {
 	if strings.TrimSpace(model) == "" {
-		return "claude-sonnet-4-6"
+		return DefaultModel
 	}
 	return model
 }
@@ -303,8 +301,7 @@ func (p *AnthropicProvider) StreamTurn(ctx context.Context, req StreamRequest, c
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return StreamResult{}, fmt.Errorf("anthropic status %d: %s", resp.StatusCode, string(errBytes))
+		return StreamResult{}, statusError("anthropic", resp)
 	}
 
 	type partialTool struct {
@@ -545,8 +542,7 @@ func (p *OpenAICompatibleProvider) StreamTurn(ctx context.Context, req StreamReq
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return StreamResult{}, fmt.Errorf("openai-compat status %d: %s", resp.StatusCode, string(errBytes))
+		return StreamResult{}, statusError("openai-compat", resp)
 	}
 
 	type accCall struct {

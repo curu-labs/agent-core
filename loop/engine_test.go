@@ -144,6 +144,12 @@ func TestPureThinkingCompletionForkAndPrematureDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	cutOff := func(_ llm.StreamRequest) (llm.StreamResult, error) {
+		return llm.StreamResult{
+			Thinking:         "Cut off mid-stream...",
+			IncompleteStream: true,
+		}, nil
+	}
 	var secondCallMessages []session.Entry
 	provider := llm.NewScriptedProvider(
 		// Turn 1: Valid pure-thinking response with normal stop
@@ -161,16 +167,12 @@ func TestPureThinkingCompletionForkAndPrematureDisconnect(t *testing.T) {
 				Text:     "Final answer.",
 			}, nil
 		},
-		// Turn 3: Prematurely disconnected pure-thinking stream -> must fail!
-		func(_ llm.StreamRequest) (llm.StreamResult, error) {
-			return llm.StreamResult{
-				Thinking:         "Cut off mid-stream...",
-				IncompleteStream: true,
-			}, nil
-		},
+		// Turn 3: a pure-thinking stream cut off on every attempt -> must fail!
+		cutOff, cutOff, cutOff, cutOff,
 	)
 
 	eng := NewEngine(store, &fakeRunner{}, policy.NewBroker(), provider, Config{})
+	eng.modelRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
 	ch, unsub := store.SubscribeEvents(sess.SessionID)
 	defer unsub()
 
@@ -231,14 +233,26 @@ turn2Done:
 		t.Fatal("expected provider to receive forked chain")
 	}
 
-	// Turn 3: Premature disconnect must emit turn_failed
+	// Turn 3: a stream cut off on every attempt is retried, then fails with the real cause.
 	if _, err := eng.Submit(ctx, protocol.TurnSubmitParams{SessionID: sess.SessionID, Prompt: "Trigger cut-off"}); err != nil {
 		t.Fatal(err)
 	}
+	retries := 0
 	for {
 		select {
 		case evt := <-ch:
+			if evt.Kind == "model_retry" {
+				retries++
+			}
 			if evt.Kind == "turn_failed" {
+				var p struct {
+					Error    string `json:"error"`
+					Attempts int    `json:"attempts"`
+				}
+				_ = json.Unmarshal(evt.Payload, &p)
+				if retries != 3 || p.Attempts != 4 || !strings.Contains(p.Error, llm.ErrStreamIncomplete.Error()) {
+					t.Fatalf("retries=%d turn_failed=%+v", retries, p)
+				}
 				return
 			}
 			if evt.Kind == "turn_completed" {

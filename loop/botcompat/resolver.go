@@ -129,16 +129,42 @@ func onDevice(p *scenario.Profile, d *scenario.Device) *scenario.Profile {
 // role's approval rules become the profile's Rules. A session on a desktop
 // runner works on the user's device (see Options.desktopDevice).
 func Resolver(h BotHooks, opts Options) scenario.ProfileResolver {
+	var models scenario.ModelResolver
+	if up, ok := h.(UserProviderResolver); ok {
+		models = UserModels(up)
+	}
 	return scenario.ProfileResolverFunc(func(ctx context.Context, s scenario.SessionRef) (*scenario.Profile, error) {
 		device := opts.desktopDevice(ctx, s)
 		prof, isBot := h.ResolveSessionBot(ctx, s.SessionID)
-		if !isBot {
-			p := codingProfile(opts, device, nil)
+		var p *scenario.Profile
+		if isBot {
+			p = botProfile(ctx, h, opts, s, prof, device)
+		} else {
+			p = codingProfile(opts, device, nil)
 			p.Lifecycle = sessionLifecycle{h: h}
-			return p, nil
 		}
-		return botProfile(ctx, h, opts, s, prof, device), nil
+		p.Models = models
+		return p, nil
 	})
+}
+
+// UserModels adapts a v0.2 UserProviderResolver: the user's own provider when
+// they configured one, and their default model when the session names none.
+// Compaction uses the same model.
+func UserModels(up UserProviderResolver) scenario.ModelResolver { return userModels{up} }
+
+type userModels struct{ up UserProviderResolver }
+
+func (m userModels) Main(ctx context.Context, s scenario.SessionRef) (llm.Provider, string, error) {
+	p, def := m.up.ResolveUserProvider(ctx, principal(s))
+	if strings.TrimSpace(s.Model) != "" {
+		return p, s.Model, nil
+	}
+	return p, strings.TrimSpace(def), nil
+}
+
+func (m userModels) Compact(ctx context.Context, s scenario.SessionRef) (llm.Provider, string, error) {
+	return m.Main(ctx, s)
 }
 
 func botProfile(ctx context.Context, h BotHooks, opts Options, s scenario.SessionRef, prof BotRuntimeProfile, device *scenario.Device) *scenario.Profile {

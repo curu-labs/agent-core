@@ -1,0 +1,443 @@
+package loop
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/loop/botcompat"
+	"github.com/curu-labs/agent-core/profiles/coding"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/scenario"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
+)
+
+// modelLog records the model of every request a provider gets.
+type modelLog struct {
+	mu     sync.Mutex
+	models []string
+}
+
+func (l *modelLog) add(m string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.models = append(l.models, m)
+}
+
+func (l *modelLog) get() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.models...)
+}
+
+// steps is a provider that runs one function per call and records the models.
+func steps(log *modelLog, fns ...func(context.Context, llm.StreamCallbacks) (llm.StreamResult, error)) llm.Provider {
+	var mu sync.Mutex
+	i := 0
+	return funcProvider{fn: func(ctx context.Context, req llm.StreamRequest, cb llm.StreamCallbacks) (llm.StreamResult, error) {
+		log.add(req.Model)
+		mu.Lock()
+		n := i
+		i++
+		mu.Unlock()
+		if n >= len(fns) {
+			return llm.StreamResult{Text: "Done."}, nil
+		}
+		return fns[n](ctx, cb)
+	}}
+}
+
+func fail(err error) func(context.Context, llm.StreamCallbacks) (llm.StreamResult, error) {
+	return func(context.Context, llm.StreamCallbacks) (llm.StreamResult, error) { return llm.StreamResult{}, err }
+}
+
+func reply(text string, usage llm.Usage) func(context.Context, llm.StreamCallbacks) (llm.StreamResult, error) {
+	return func(_ context.Context, cb llm.StreamCallbacks) (llm.StreamResult, error) {
+		if cb.OnTextDelta != nil {
+			cb.OnTextDelta(text)
+		}
+		return llm.StreamResult{Text: text, StopReason: "end_turn", Usage: usage}, nil
+	}
+}
+
+func eventsOf(t *testing.T, h *profileHarness, kind string) []protocol.SessionEventParams {
+	t.Helper()
+	evts, err := h.store.ListEventsSince(context.Background(), h.sid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []protocol.SessionEventParams
+	for _, e := range evts {
+		if e.Kind == kind {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// VBOT-28: a failed model call fails the turn with the provider's error, once,
+// instead of looping until "exceeded maximum agent loop iterations".
+func TestModelErrorFailsTurnWithRealCause(t *testing.T) {
+	var log modelLog
+	prov := steps(&log, fail(&llm.StatusError{Provider: "anthropic", StatusCode: 400, Body: "max_tokens too large"}))
+	h := newProfileHarness(t, protocol.PermissionModeDefault, &recordingRunner{}, prov, testProfile(nil))
+	h.submit("hi")
+	evt := h.waitFor("turn_failed")
+
+	var p struct {
+		Error    string `json:"error"`
+		Kind     string `json:"kind"`
+		Model    string `json:"model"`
+		Attempts int    `json:"attempts"`
+	}
+	if err := json.Unmarshal(evt.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Error != "model call failed: anthropic status 400: max_tokens too large" || p.Kind != "model" || p.Model != "test-model" || p.Attempts != 1 {
+		t.Fatalf("turn_failed = %+v", p)
+	}
+	if n := len(log.get()); n != 1 {
+		t.Fatalf("a non-retryable error was sent %d times", n)
+	}
+	if cuts := eventsOf(t, h, "step_cut"); len(cuts) != 0 {
+		t.Fatalf("a model error was taken for urgent steering: %+v", cuts)
+	}
+}
+
+func TestModelRetriesOnTheSameModel(t *testing.T) {
+	var log modelLog
+	prov := steps(&log,
+		func(_ context.Context, cb llm.StreamCallbacks) (llm.StreamResult, error) {
+			cb.OnTextDelta("partial ")
+			return llm.StreamResult{}, &llm.StatusError{Provider: "anthropic", StatusCode: 529, Body: "overloaded"}
+		},
+		fail(&llm.StatusError{Provider: "anthropic", StatusCode: 429, Body: "slow down", RetryAfter: 30 * time.Millisecond}),
+		reply("answer", llm.Usage{}),
+	)
+	h := newProfileHarness(t, protocol.PermissionModeDefault, &recordingRunner{}, prov, testProfile(nil))
+	h.eng.modelRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	h.submit("hi")
+	h.waitFor("turn_completed")
+
+	if got := log.get(); strings.Join(got, ",") != "test-model,test-model,test-model" {
+		t.Fatalf("models = %v", got)
+	}
+	deltas := eventsOf(t, h, "text_delta")
+	retries := eventsOf(t, h, "model_retry")
+	if len(retries) != 2 || len(deltas) != 2 {
+		t.Fatalf("model_retry = %d, text_delta = %d", len(retries), len(deltas))
+	}
+	var r1, r2 map[string]any
+	_ = json.Unmarshal(retries[0].Payload, &r1)
+	_ = json.Unmarshal(retries[1].Payload, &r2)
+	if r1["attempt"] != 1.0 || r1["max_attempts"] != 4.0 || r1["discard_from_seq"] != float64(deltas[0].Seq) || !strings.Contains(r1["error"].(string), "529") {
+		t.Fatalf("first retry = %v", r1)
+	}
+	if r2["attempt"] != 2.0 || r2["delay_ms"] != 30.0 || r2["discard_from_seq"] != nil {
+		t.Fatalf("second retry = %v (want the server's Retry-After)", r2)
+	}
+	chain, _ := h.store.ProjectActiveChain(context.Background(), h.sid)
+	if last := chain[len(chain)-1]; last.Role != session.RoleAssistant || last.Blocks[0].Text != "answer" {
+		t.Fatalf("assistant entry = %+v", last)
+	}
+}
+
+func TestStreamModelRetryPolicy(t *testing.T) {
+	unavailable := &llm.StatusError{Provider: "openai-compat", StatusCode: 503, Body: "down"}
+	cases := []struct {
+		name     string
+		err      error
+		attempts int
+	}{
+		{"unknown error", errors.New("boom"), 1},
+		{"bad request", &llm.StatusError{StatusCode: 400}, 1},
+		{"server error", unavailable, 4},
+		{"interrupted stream", llm.ErrStreamIncomplete, 4},
+		{"Retry-After beyond the limit", &llm.StatusError{StatusCode: 429, RetryAfter: 2 * time.Minute}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var log modelLog
+			prov := steps(&log, fail(tc.err), fail(tc.err), fail(tc.err), fail(tc.err), fail(tc.err))
+			e := NewEngine(nil, nil, nil, prov, Config{})
+			e.modelRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+			_, err := e.streamModel(context.Background(), scenario.PurposeMain, turnModel{provider: prov, model: "m"}, llm.StreamRequest{}, llm.StreamCallbacks{}, nil)
+			var me *modelError
+			if !errors.As(err, &me) || me.attempts != tc.attempts || len(log.get()) != tc.attempts || !errors.Is(err, tc.err) {
+				t.Fatalf("err = %v, calls = %d, want %d attempts", err, len(log.get()), tc.attempts)
+			}
+		})
+	}
+
+	t.Run("cancelled while waiting", func(t *testing.T) {
+		var log modelLog
+		prov := steps(&log, fail(unavailable))
+		e := NewEngine(nil, nil, nil, prov, Config{})
+		e.modelRetryDelays = []time.Duration{time.Hour}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { time.Sleep(20 * time.Millisecond); cancel() }()
+		start := time.Now()
+		if _, err := e.streamModel(ctx, scenario.PurposeMain, turnModel{provider: prov}, llm.StreamRequest{}, llm.StreamCallbacks{}, nil); err == nil || time.Since(start) > 5*time.Second {
+			t.Fatalf("err = %v after %v", err, time.Since(start))
+		}
+	})
+}
+
+// Urgent steering still cuts the stream and the turn goes on.
+func TestUrgentSteeringCutsTheStream(t *testing.T) {
+	streaming := make(chan struct{})
+	var log modelLog
+	prov := steps(&log,
+		func(ctx context.Context, cb llm.StreamCallbacks) (llm.StreamResult, error) {
+			cb.OnTextDelta("thinking aloud")
+			close(streaming)
+			<-ctx.Done()
+			return llm.StreamResult{}, ctx.Err()
+		},
+		reply("after steering", llm.Usage{}),
+	)
+	h := newProfileHarness(t, protocol.PermissionModeDefault, &recordingRunner{}, prov, testProfile(nil))
+	h.submit("hi")
+	<-streaming
+	h.eng.NotifyUrgentSteering(h.sid)
+	h.waitFor("turn_completed")
+	if cuts := eventsOf(t, h, "step_cut"); len(cuts) != 1 {
+		t.Fatalf("step_cut = %d", len(cuts))
+	}
+	if retries := eventsOf(t, h, "model_retry"); len(retries) != 0 {
+		t.Fatalf("a cut stream was retried: %d", len(retries))
+	}
+}
+
+// fixedModels is a ModelResolver that records its calls.
+type fixedModels struct {
+	mu              sync.Mutex
+	main, compact   turnModel
+	mainN, compactN int
+	refs            []scenario.SessionRef
+}
+
+func (m *fixedModels) Main(_ context.Context, s scenario.SessionRef) (llm.Provider, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mainN++
+	m.refs = append(m.refs, s)
+	return m.main.provider, m.main.model, nil
+}
+
+func (m *fixedModels) Compact(_ context.Context, s scenario.SessionRef) (llm.Provider, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.compactN++
+	return m.compact.provider, m.compact.model, nil
+}
+
+func TestModelResolverIsAskedOncePerTurn(t *testing.T) {
+	var mainLog, compactLog, defaultLog modelLog
+	mainProv := steps(&mainLog,
+		func(context.Context, llm.StreamCallbacks) (llm.StreamResult, error) {
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call("c1", "MyRead", `{"file_path":"a"}`)}, Usage: llm.Usage{InputTokens: 10}}, nil
+		},
+		reply("done", llm.Usage{InputTokens: 500, OutputTokens: 5}),
+	)
+	compactProv := steps(&compactLog, reply("<summary>short</summary>", llm.Usage{InputTokens: 7}))
+	models := &fixedModels{main: turnModel{provider: mainProv, model: "main-model"}, compact: turnModel{provider: compactProv, model: "compact-model"}}
+	lc := &lifecycleRecorder{}
+	prof := testProfile(lc, scenario.Tool{Spec: llm.ToolSpec{Name: "MyRead"}, Op: "fs.read", Target: scenario.TargetPrimary})
+	prof.Models = models
+
+	h := newGateHarness(t, protocol.PermissionModeDefault, &recordingRunner{}, steps(&defaultLog), Config{Profiles: staticProfiles(prof), AutoCompactTokenCap: 100})
+	h.submit("read")
+	got := lc.waitEnds(t, 1)
+
+	if models.mainN != 1 || models.compactN != 1 {
+		t.Fatalf("Main called %d times, Compact %d times; want once each per turn", models.mainN, models.compactN)
+	}
+	if models.refs[0].Model != "test-model" {
+		t.Fatalf("resolver saw %+v, want the session's model", models.refs[0])
+	}
+	if m := mainLog.get(); strings.Join(m, ",") != "main-model,main-model" {
+		t.Fatalf("main calls = %v", m)
+	}
+	if m := compactLog.get(); strings.Join(m, ",") != "compact-model" {
+		t.Fatalf("compaction calls = %v", m)
+	}
+	if n := len(defaultLog.get()); n != 0 {
+		t.Fatalf("the default provider was called %d times", n)
+	}
+	var usage []string
+	for _, u := range got.usage {
+		usage = append(usage, u.Purpose+":"+u.Model)
+	}
+	if strings.Join(usage, ",") != "main:main-model,main:main-model,compact:compact-model" {
+		t.Fatalf("OnUsage = %v", usage)
+	}
+}
+
+// subagentRouter records its requests and answers with route or err.
+type subagentRouter struct {
+	mu    sync.Mutex
+	reqs  []scenario.SubagentRequest
+	route scenario.Route
+	err   error
+}
+
+func (r *subagentRouter) Route(_ context.Context, req scenario.SubagentRequest) (scenario.Route, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reqs = append(r.reqs, req)
+	return r.route, r.err
+}
+
+func TestSubagentRouterPicksTheSubagentModel(t *testing.T) {
+	var mainLog, subLog modelLog
+	var last llm.StreamRequest
+	var first llm.StreamRequest
+	mainProv := steps(&mainLog,
+		func(context.Context, llm.StreamCallbacks) (llm.StreamResult, error) {
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call("c1", "Agent", `{"subagent_type":"Explore","description":"look","prompt":"find it","difficulty":"light"}`)}}, nil
+		},
+		func(context.Context, llm.StreamCallbacks) (llm.StreamResult, error) {
+			return llm.StreamResult{Text: "ok"}, nil
+		},
+	)
+	subProv := steps(&subLog,
+		func(context.Context, llm.StreamCallbacks) (llm.StreamResult, error) {
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call("s1", "Read", `{"file_path":"a"}`)}, Usage: llm.Usage{InputTokens: 3}}, nil
+		},
+		reply("report", llm.Usage{InputTokens: 4}),
+	)
+	recordMain := funcProvider{fn: func(ctx context.Context, req llm.StreamRequest, cb llm.StreamCallbacks) (llm.StreamResult, error) {
+		if len(mainLog.get()) == 0 {
+			first = req
+		} else {
+			last = req
+		}
+		return mainProv.StreamTurn(ctx, req, cb)
+	}}
+	router := &subagentRouter{route: scenario.Route{Provider: subProv, Model: "light-model", Tier: "light", Reason: "model said light"}}
+	lc := &lifecycleRecorder{}
+	prof := coding.Profile(coding.Options{HasPrimary: true})
+	prof.Lifecycle, prof.SubagentRouter = lc, router
+
+	h := newGateHarness(t, protocol.PermissionModeDefault, sandboxedPrimary(), recordMain, Config{Profiles: staticProfiles(prof)})
+	h.submit("explore")
+	got := lc.waitEnds(t, 1)
+
+	if len(router.reqs) != 1 {
+		t.Fatalf("router called %d times, want once for the subagent", len(router.reqs))
+	}
+	if r := router.reqs[0]; r.AgentType != "Explore" || r.Difficulty != "light" || r.ParentStuck || r.Session.SessionID != h.sid {
+		t.Fatalf("route request = %+v", r)
+	}
+	if m := subLog.get(); strings.Join(m, ",") != "light-model,light-model" {
+		t.Fatalf("subagent calls = %v", m)
+	}
+	if m := mainLog.get(); strings.Join(m, ",") != "test-model,test-model" {
+		t.Fatalf("main calls = %v", m)
+	}
+	if !strings.Contains(string(specOf(t, first, "Agent").InputSchema), `"difficulty"`) {
+		t.Fatal("the Agent tool does not offer difficulty though the profile has a router")
+	}
+	if res := resultFor(t, last, "c1"); res.IsError || res.Content != "report" {
+		t.Fatalf("Agent result = %+v", res)
+	}
+	var usage []string
+	for _, u := range got.usage {
+		usage = append(usage, u.Purpose+":"+u.Model+":"+u.Tier+":"+u.Reason)
+	}
+	want := "main:test-model::,subagent:light-model:light:model said light,subagent:light-model:light:model said light,main:test-model::"
+	if strings.Join(usage, ",") != want {
+		t.Fatalf("OnUsage = %v", usage)
+	}
+	started := eventsOf(t, h, "subagent_started")
+	var sp map[string]any
+	_ = json.Unmarshal(started[0].Payload, &sp)
+	if sp["model"] != "light-model" || sp["tier"] != "light" {
+		t.Fatalf("subagent_started = %v", sp)
+	}
+
+	// Without a router of its own a profile gets TierRouter: the catalogue model of
+	// the difficulty, haiku when none is given, and the parent's model when the
+	// parent runs on a user's own provider.
+	plain := coding.Profile(coding.Options{HasPrimary: true})
+	specs, _ := h.eng.turnToolSpecs(context.Background(), plain, h.meta())
+	if !strings.Contains(string(specOf(t, llm.StreamRequest{Tools: specs}, "Agent").InputSchema), `"difficulty"`) {
+		t.Fatal("difficulty not offered with the default router")
+	}
+	for difficulty, want := range map[string]string{"": "claude-haiku-5.5", "bogus": "claude-haiku-5.5", "heavy": "claude-opus-5.5"} {
+		r, err := h.eng.routeSubagent(context.Background(), plain, h.meta(), "t_other", "Explore", difficulty)
+		if err != nil || r.model.model != want {
+			t.Fatalf("default route for %q = %+v, %v; want %s", difficulty, r, err, want)
+		}
+	}
+	byok := coding.Profile(coding.Options{HasPrimary: true})
+	byok.Models = &fixedModels{main: turnModel{provider: llm.NewScriptedProvider(), model: "deepseek-v4.1-flash"}}
+	if r, _ := h.eng.routeSubagent(context.Background(), byok, h.meta(), "t_byok", "Explore", "light"); r.model.model != "deepseek-v4.1-flash" {
+		t.Fatalf("subagent of a parent on the user's provider = %+v, want the parent's model", r)
+	}
+}
+
+// A session that names no model runs on the default catalogue model.
+func TestDefaultModel(t *testing.T) {
+	e := NewEngine(nil, nil, nil, llm.NewScriptedProvider(), Config{})
+	m, err := e.mainModel(context.Background(), testProfile(nil), session.SessionMeta{SessionID: "s"}, "t")
+	if err != nil || m.model != llm.DefaultModel || llm.DefaultModel != "claude-haiku-5.5" {
+		t.Fatalf("main model = %+v, %v", m, err)
+	}
+}
+
+func TestSubagentRoutingErrorFailsTheSpawn(t *testing.T) {
+	var last llm.StreamRequest
+	prov := llm.NewScriptedProvider(
+		calls(call("c1", "Agent", `{"subagent_type":"Explore","description":"look","prompt":"find it"}`)),
+		capture(&last),
+	)
+	prof := coding.Profile(coding.Options{HasPrimary: true})
+	prof.SubagentRouter = &subagentRouter{err: errors.New("no tier available")}
+	h := newGateHarness(t, protocol.PermissionModeDefault, sandboxedPrimary(), prov, Config{Profiles: staticProfiles(prof)})
+	h.submit("explore")
+	h.waitFor("turn_completed")
+	if res := resultFor(t, last, "c1"); !res.IsError || res.Content != "subagent routing failed: no tier available" {
+		t.Fatalf("Agent result = %+v", res)
+	}
+}
+
+func specOf(t *testing.T, req llm.StreamRequest, name string) llm.ToolSpec {
+	t.Helper()
+	for _, s := range req.Tools {
+		if s.Name == name {
+			return s
+		}
+	}
+	t.Fatalf("%s not offered", name)
+	return llm.ToolSpec{}
+}
+
+type userProviders struct {
+	prov  llm.Provider
+	model string
+}
+
+func (u userProviders) ResolveUserProvider(context.Context, tenant.Principal) (llm.Provider, string) {
+	return u.prov, u.model
+}
+
+// The compat layer keeps v0.2's BYOK rule: the session's model wins, the user's
+// default fills in, and the user's provider replaces the default one.
+func TestCompatUserModels(t *testing.T) {
+	byok := llm.NewScriptedProvider()
+	m := botcompat.UserModels(userProviders{prov: byok, model: "user-default"})
+	if p, model, _ := m.Main(context.Background(), scenario.SessionRef{Model: "session-model"}); p != byok || model != "session-model" {
+		t.Fatalf("Main = %v %q", p, model)
+	}
+	if _, model, _ := m.Compact(context.Background(), scenario.SessionRef{}); model != "user-default" {
+		t.Fatalf("Compact model = %q", model)
+	}
+}

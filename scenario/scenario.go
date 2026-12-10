@@ -26,6 +26,8 @@ type SessionRef struct {
 	// e.g. for a desktop coding session that works only on the user's computer.
 	PrimaryRunnerID string
 	IsSidechain     bool
+	// Model is the model the session asked for (SessionMeta.Model); may be empty.
+	Model string
 }
 
 // ProfileResolver decides the scenario per session; one control plane can host
@@ -79,6 +81,12 @@ type Profile struct {
 	DescribeActivity func(ToolCall) string
 	// Lifecycle is optional.
 	Lifecycle Lifecycle
+	// Models picks the main and compaction model; nil uses the engine's default
+	// provider with the session's model, or llm.DefaultModel.
+	Models ModelResolver
+	// SubagentRouter picks each subagent's model when it starts; nil uses
+	// TierRouter.
+	SubagentRouter SubagentRouter
 }
 
 // Tool looks up a profile tool by its model-facing name.

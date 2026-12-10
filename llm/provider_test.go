@@ -267,7 +267,7 @@ func TestGatewayBearerAuthAndDefaultModelFallback(t *testing.T) {
 	if gotAuth != "Bearer gateway-auth-tok" || gotAPIKey != "" {
 		t.Fatalf("expected Bearer auth without x-api-key, got Authorization=%q x-api-key=%q", gotAuth, gotAPIKey)
 	}
-	if !strings.Contains(gotBody, `"model":"claude-sonnet-4-6"`) {
-		t.Fatalf("expected empty model normalized to claude-sonnet-4-6, got %s", gotBody)
+	if !strings.Contains(gotBody, `"model":"claude-haiku-5.5"`) {
+		t.Fatalf("expected empty model normalized to the default claude-haiku-5.5, got %s", gotBody)
 	}
 }

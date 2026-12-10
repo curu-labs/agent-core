@@ -163,7 +163,7 @@ type sessionRuntime struct {
 	concludeTurn  bool
 	taintedTurn   bool
 	cancelTurn    context.CancelFunc
-	cancelStream  context.CancelFunc
+	cancelStream  context.CancelCauseFunc
 	cancelTool    context.CancelFunc
 	snapshotCache *protocol.WorkspaceSnapshotResult
 	// profile is the session's profile resolved for profileTurnID, under the
@@ -172,6 +172,10 @@ type sessionRuntime struct {
 	profileRef    scenario.SessionRef
 	profileTurnID string
 	profileMode   protocol.PermissionMode
+	// models are the turn's main and compaction models, fixed for the turn.
+	models turnModels
+	// stuckTurnID is the turn the stuck detector last warned about.
+	stuckTurnID string
 	// activity reports what the agent is doing; waitingEvent is set when the
 	// turn registered a wait.for, so that it ends waiting rather than idle.
 	activity     *activityTracker
@@ -207,11 +211,12 @@ type Engine struct {
 	limiter  *tenant.Limiter
 	cfg      Config
 
-	mu            sync.Mutex
-	profiles      scenario.ProfileResolver
-	userProviders UserProviderResolver
-	sessions      map[string]*sessionRuntime
-	compactFails  map[string]int
+	mu           sync.Mutex
+	profiles     scenario.ProfileResolver
+	sessions     map[string]*sessionRuntime
+	compactFails map[string]int
+	// modelRetryDelays are the waits before each repeat of a failed model call.
+	modelRetryDelays []time.Duration
 }
 
 func NewEngine(store session.Store, runners RunnerClient, broker *policy.Broker, provider llm.Provider, cfg Config) *Engine {
@@ -243,6 +248,8 @@ func NewEngine(store session.Store, runners RunnerClient, broker *policy.Broker,
 		cfg:          cfg,
 		sessions:     make(map[string]*sessionRuntime),
 		compactFails: make(map[string]int),
+
+		modelRetryDelays: defaultModelRetryDelays,
 	}
 	switch {
 	case cfg.Profiles != nil:
@@ -252,7 +259,6 @@ func NewEngine(store session.Store, runners RunnerClient, broker *policy.Broker,
 	default:
 		e.profiles = botcompat.CodingResolver(e.compatOptions())
 	}
-	e.userProviders, _ = cfg.Bots.(UserProviderResolver)
 	return e
 }
 
@@ -277,10 +283,6 @@ func (e *Engine) SetBotHooks(h BotHooks) {
 		r = botcompat.Resolver(h, e.compatOptions())
 	}
 	e.SetProfiles(r)
-	up, _ := h.(UserProviderResolver)
-	e.mu.Lock()
-	e.userProviders = up
-	e.mu.Unlock()
 }
 
 // compatOptions let the built-in resolvers offer web search when a trusted
@@ -324,6 +326,7 @@ func (e *Engine) sessionRef(meta session.SessionMeta) scenario.SessionRef {
 		UserID:          meta.UserID,
 		PrimaryRunnerID: meta.RunnerID,
 		IsSidechain:     meta.IsSidechain,
+		Model:           meta.Model,
 	}
 }
 
@@ -392,12 +395,6 @@ func (e *Engine) turnEnded(ctx context.Context, sessionID, turnID string, status
 	if p.Lifecycle != nil {
 		p.Lifecycle.OnTurnEnd(ctx, scenario.TurnEnd{Session: ref, TurnID: turnID, Status: status, Seq: seq, Quiet: quiet})
 	}
-}
-
-func (e *Engine) getUserProviders() UserProviderResolver {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.userProviders
 }
 
 func (e *Engine) getRuntime(sessionID string) *sessionRuntime {
@@ -707,7 +704,7 @@ func (e *Engine) preemptForUrgentSteering(sessionID string) {
 	toolCancel := rt.cancelTool
 	rt.mu.Unlock()
 	if streamCancel != nil {
-		streamCancel()
+		streamCancel(errUrgentSteering)
 	}
 	if toolCancel != nil {
 		time.AfterFunc(1*time.Second, toolCancel)
@@ -929,6 +926,11 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 			return
 		}
 	}
+	model, err := e.mainModel(bg, prof, meta, turnID)
+	if err != nil {
+		e.finishTurn(sessionID, turnID, session.TurnFailed, err)
+		return
+	}
 
 	snap := e.ensureWorkspaceSnapshot(ctx, rt, meta, turnID)
 	var lastSig string
@@ -1024,40 +1026,54 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 			Plan:               meta.PermissionMode == protocol.PermissionModePlan,
 		})
 
-		streamCtx, cancelStream := context.WithCancel(ctx)
+		streamCtx, cancelStream := context.WithCancelCause(ctx)
 		rt.mu.Lock()
 		rt.cancelStream = cancelStream
 		rt.mu.Unlock()
 
-		var streamMaxSeq uint64
+		// streamMaxSeq is the last delta event of the current attempt and
+		// attemptFirstSeq its first; a retried attempt streams anew.
+		var streamMaxSeq, attemptFirstSeq uint64
 		var streamedTextBuf strings.Builder
-		activeProvider, activeModel := e.resolveProviderAndModel(bg, meta)
-		streamRes, err := activeProvider.StreamTurn(streamCtx, llm.StreamRequest{
-			Model:        activeModel,
+		noteDelta := func(seq uint64) {
+			if attemptFirstSeq == 0 {
+				attemptFirstSeq = seq
+			}
+			if seq > streamMaxSeq {
+				streamMaxSeq = seq
+			}
+		}
+		streamRes, err := e.streamModel(streamCtx, scenario.PurposeMain, model, llm.StreamRequest{
 			SystemPrompt: sysPrompt,
 			Messages:     chain,
 			Tools:        toolSpecs,
 		}, llm.StreamCallbacks{
 			OnTextDelta: func(delta string) {
 				streamedTextBuf.WriteString(delta)
-				if evt, err := e.store.AppendEvent(bg, sessionID, turnID, "text_delta", map[string]any{"delta": delta}); err == nil && evt.Seq > streamMaxSeq {
-					streamMaxSeq = evt.Seq
+				if evt, err := e.store.AppendEvent(bg, sessionID, turnID, "text_delta", map[string]any{"delta": delta}); err == nil {
+					noteDelta(evt.Seq)
 				}
 			},
 			OnThinkingDelta: func(delta string) {
-				if evt, err := e.store.AppendEvent(bg, sessionID, turnID, "thinking_delta", map[string]any{"delta": delta}); err == nil && evt.Seq > streamMaxSeq {
-					streamMaxSeq = evt.Seq
+				if evt, err := e.store.AppendEvent(bg, sessionID, turnID, "thinking_delta", map[string]any{"delta": delta}); err == nil {
+					noteDelta(evt.Seq)
 				}
 			},
+		}, func(r modelRetry) {
+			e.modelRetryEvent(sessionID, turnID, scenario.PurposeMain, r, attemptFirstSeq)
+			streamedTextBuf.Reset()
+			streamMaxSeq, attemptFirstSeq = 0, 0
 		})
+		// Read the cause before cancelling: cancelling sets it for every stream.
+		preempted := errors.Is(context.Cause(streamCtx), errUrgentSteering)
 		rt.mu.Lock()
 		rt.cancelStream = nil
 		rt.mu.Unlock()
-		cancelStream()
+		cancelStream(nil)
 
 		if err != nil {
 			// Preempted mid-stream by `now` urgent steering while the Turn itself was NOT cancelled!
-			if ctx.Err() == nil && streamCtx.Err() != nil {
+			if ctx.Err() == nil && preempted {
 				partial := strings.TrimSpace(streamedTextBuf.String())
 				cutEvt, _ := e.store.AppendEvent(bg, sessionID, turnID, "step_cut", map[string]any{
 					"partial_text": partial,
@@ -1084,10 +1100,6 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 			e.finishTurn(sessionID, turnID, session.TurnFailed, err)
 			return
 		}
-		if streamRes.IncompleteStream {
-			e.finishTurn(sessionID, turnID, session.TurnFailed, errors.New("model stream disconnected prematurely before completion"))
-			return
-		}
 
 		totalInTok += streamRes.Usage.InputTokens
 		totalOutTok += streamRes.Usage.OutputTokens
@@ -1097,7 +1109,7 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 			streamRes.Usage.InputTokens+streamRes.Usage.OutputTokens,
 		)
 		if prof.Lifecycle != nil {
-			prof.Lifecycle.OnUsage(bg, scenario.UsageInfo{Session: ref, TurnID: turnID, Model: activeModel, Purpose: scenario.PurposeMain, Usage: streamRes.Usage})
+			prof.Lifecycle.OnUsage(bg, scenario.UsageInfo{Session: ref, TurnID: turnID, Model: model.model, Purpose: scenario.PurposeMain, Usage: streamRes.Usage})
 		}
 
 		var assistantBlocks []session.ContentBlock
@@ -1159,7 +1171,7 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 					UserID:       meta.UserID,
 					SessionID:    sessionID,
 					TurnID:       turnID,
-					Model:        meta.Model,
+					Model:        model.model,
 					Status:       string(session.TurnCompleted),
 					InputTokens:  totalInTok,
 					OutputTokens: totalOutTok,
@@ -1192,6 +1204,9 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 
 		assess := stuck.RecordStep(streamRes.ToolCalls, toolResults)
 		if assess.Stage == StuckWarn {
+			rt.mu.Lock()
+			rt.stuckTurnID = turnID
+			rt.mu.Unlock()
 			_, _ = e.store.AppendEvent(bg, sessionID, turnID, "stuck_warning", map[string]any{
 				"pattern": assess.Pattern,
 			})
@@ -1299,13 +1314,18 @@ func (e *Engine) runLLMAutoCompact(ctx context.Context, prof *scenario.Profile, 
 		Blocks:    []session.ContentBlock{{Type: "text", Text: compactInstruction}},
 	})
 
-	activeProvider, activeModel := e.resolveProviderAndModel(bg, meta)
-	sumRes, err := activeProvider.StreamTurn(ctx, llm.StreamRequest{
-		Model:        activeModel,
+	model, err := e.compactModel(bg, prof, meta, turnID)
+	if err != nil {
+		e.recordCompactOutcome(meta.SessionID, turnID, false)
+		return
+	}
+	sumRes, err := e.streamModel(ctx, scenario.PurposeCompact, model, llm.StreamRequest{
 		SystemPrompt: sysPrompt,
 		Messages:     compactMessages,
 		Tools:        nil, // strictly no tools during compaction turn
-	}, llm.StreamCallbacks{})
+	}, llm.StreamCallbacks{}, func(r modelRetry) {
+		e.modelRetryEvent(meta.SessionID, turnID, scenario.PurposeCompact, r, 0)
+	})
 
 	if err == nil {
 		if sumRes.Usage.InputTokens > 0 || sumRes.Usage.OutputTokens > 0 {
@@ -1315,11 +1335,11 @@ func (e *Engine) runLLMAutoCompact(ctx context.Context, prof *scenario.Profile, 
 			)
 		}
 		if prof.Lifecycle != nil {
-			prof.Lifecycle.OnUsage(bg, scenario.UsageInfo{Session: e.sessionRef(meta), TurnID: turnID, Model: activeModel, Purpose: scenario.PurposeCompact, Usage: sumRes.Usage})
+			prof.Lifecycle.OnUsage(bg, scenario.UsageInfo{Session: e.sessionRef(meta), TurnID: turnID, Model: model.model, Purpose: scenario.PurposeCompact, Usage: sumRes.Usage})
 		}
 	}
 
-	if err != nil || sumRes.IncompleteStream || len(sumRes.ToolCalls) > 0 {
+	if err != nil || len(sumRes.ToolCalls) > 0 {
 		e.recordCompactOutcome(meta.SessionID, turnID, false)
 		return
 	}
@@ -1356,6 +1376,9 @@ func (e *Engine) turnToolSpecs(ctx context.Context, prof *scenario.Profile, meta
 				continue
 			}
 			t.Spec = waitForSpec(t.Spec, prof.Waitables)
+		}
+		if t.Op == opAgentSpawn {
+			t.Spec = spawnSpec(t.Spec)
 		}
 		specs = append(specs, t.Spec)
 	}
@@ -2066,6 +2089,7 @@ func (e *Engine) runSubagentSync(ctx context.Context, prof *scenario.Profile, pa
 		SubagentType string `json:"subagent_type"`
 		Description  string `json:"description"`
 		Prompt       string `json:"prompt"`
+		Difficulty   string `json:"difficulty"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Prompt) == "" {
 		return errBlock(parentCallID, "invalid Agent arguments: prompt is required")
@@ -2074,6 +2098,10 @@ func (e *Engine) runSubagentSync(ctx context.Context, prof *scenario.Profile, pa
 	def, ok := lookupSubagent(prof.Subagents, args.SubagentType)
 	if !ok {
 		return errBlock(parentCallID, fmt.Sprintf("subagent type %q is not available in this session", args.SubagentType))
+	}
+	route, err := e.routeSubagent(ctx, prof, parentMeta, parentTurnID, def.Type, args.Difficulty)
+	if err != nil {
+		return errBlock(parentCallID, err.Error())
 	}
 	subMode := parentMeta.PermissionMode
 	if def.ReadOnly {
@@ -2085,7 +2113,7 @@ func (e *Engine) runSubagentSync(ctx context.Context, prof *scenario.Profile, pa
 		OrgID:          parentMeta.OrgID,
 		UserID:         parentMeta.UserID,
 		RunnerID:       parentMeta.RunnerID,
-		Model:          parentMeta.Model,
+		Model:          route.model.model,
 		PermissionMode: subMode,
 		SystemPrompt:   def.SystemPrompt,
 		IsSidechain:    true,
@@ -2094,12 +2122,20 @@ func (e *Engine) runSubagentSync(ctx context.Context, prof *scenario.Profile, pa
 		return errBlock(parentCallID, "failed to create subagent session: "+err.Error())
 	}
 
-	_, _ = e.store.AppendEvent(bg, parentMeta.SessionID, parentTurnID, "subagent_started", map[string]any{
+	started := map[string]any{
 		"tool_call_id":     parentCallID,
 		"subagent_session": subSess.SessionID,
 		"subagent_type":    def.Type,
 		"description":      args.Description,
-	})
+		"model":            route.model.model,
+	}
+	if route.tier != "" {
+		started["tier"] = route.tier
+	}
+	if route.reason != "" {
+		started["reason"] = route.reason
+	}
+	_, _ = e.store.AppendEvent(bg, parentMeta.SessionID, parentTurnID, "subagent_started", started)
 
 	_, _ = e.store.AppendEntry(bg, session.Entry{
 		SessionID: subSess.SessionID,
@@ -2118,24 +2154,27 @@ func (e *Engine) runSubagentSync(ctx context.Context, prof *scenario.Profile, pa
 		if err != nil {
 			return errBlock(parentCallID, err.Error())
 		}
-		subProvider, subModel := e.resolveProviderAndModel(bg, parentMeta)
-		if strings.TrimSpace(subSess.Model) != "" {
-			subModel = subSess.Model
-		}
-		res, err := subProvider.StreamTurn(ctx, llm.StreamRequest{
-			Model:        subModel,
+		res, err := e.streamModel(ctx, scenario.PurposeSubagent, route.model, llm.StreamRequest{
 			SystemPrompt: def.SystemPrompt,
 			Messages:     subChain,
 			Tools:        allowedTools,
-		}, llm.StreamCallbacks{})
+		}, llm.StreamCallbacks{}, func(r modelRetry) {
+			e.modelRetryEvent(parentMeta.SessionID, parentTurnID, scenario.PurposeSubagent, r, 0)
+		})
 		if err != nil {
-			return errBlock(parentCallID, "subagent model error: "+err.Error())
+			return errBlock(parentCallID, "subagent "+err.Error())
 		}
 
 		e.limiter.RecordTokens(
 			tenant.Principal{OrgID: parentMeta.OrgID, UserID: parentMeta.UserID},
 			res.Usage.InputTokens+res.Usage.OutputTokens,
 		)
+		if prof.Lifecycle != nil {
+			prof.Lifecycle.OnUsage(bg, scenario.UsageInfo{
+				Session: e.sessionRef(parentMeta), TurnID: parentTurnID, Model: route.model.model,
+				Purpose: scenario.PurposeSubagent, Tier: route.tier, Reason: route.reason, Usage: res.Usage,
+			})
+		}
 
 		var aBlocks []session.ContentBlock
 		if res.Text != "" {
@@ -2373,7 +2412,12 @@ func (e *Engine) finishTurn(sessionID, turnID string, status session.TurnStatus,
 		if turnErr != nil {
 			msg = turnErr.Error()
 		}
-		_, _ = e.store.AppendEvent(bg, sessionID, turnID, "turn_failed", map[string]any{"error": msg})
+		payload := map[string]any{"error": msg}
+		var me *modelError
+		if errors.As(turnErr, &me) {
+			payload["kind"], payload["model"], payload["attempts"] = "model", me.model, me.attempts
+		}
+		_, _ = e.store.AppendEvent(bg, sessionID, turnID, "turn_failed", payload)
 		e.turnEnded(bg, sessionID, turnID, final, 0, false)
 	}
 	return final == status
@@ -2442,21 +2486,6 @@ func (e *Engine) launchTurn(sessionID, turnID string, releaseSlot func(), run fu
 // DrainQueuedTurn resumes any pending queued message on an idle/recovered session.
 func (e *Engine) DrainQueuedTurn(sessionID string) {
 	e.startQueuedTurn(sessionID)
-}
-
-func (e *Engine) resolveProviderAndModel(ctx context.Context, meta session.SessionMeta) (llm.Provider, string) {
-	activeProvider := e.provider
-	activeModel := meta.Model
-	if upResolver := e.getUserProviders(); upResolver != nil {
-		userProv, userDefaultModel := upResolver.ResolveUserProvider(ctx, tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID})
-		if userProv != nil {
-			activeProvider = userProv
-		}
-		if strings.TrimSpace(activeModel) == "" && strings.TrimSpace(userDefaultModel) != "" {
-			activeModel = userDefaultModel
-		}
-	}
-	return activeProvider, activeModel
 }
 
 func (e *Engine) startQueuedTurn(sessionID string) {
