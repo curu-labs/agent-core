@@ -59,15 +59,15 @@ Consumers:
 Go:
 
 ```sh
-go get github.com/curu-labs/agent-core@v0.3.1
+go get github.com/curu-labs/agent-core@v0.3.2
 ```
 
 Rust (both the Go and Rust sides take the same tag):
 
 ```toml
 [dependencies]
-vcoder-protocol = { git = "https://github.com/curu-labs/agent-core", tag = "v0.3.1" }
-vcoder-runner   = { git = "https://github.com/curu-labs/agent-core", tag = "v0.3.1" }
+vcoder-protocol = { git = "https://github.com/curu-labs/agent-core", tag = "v0.3.2" }
+vcoder-runner   = { git = "https://github.com/curu-labs/agent-core", tag = "v0.3.2" }
 ```
 
 Prebuilt `vcoder-runner` binaries (`linux-amd64`, `linux-arm64`, `darwin-arm64`, each with a `.sha256` file) are attached to every GitHub Release. Linux binaries are statically linked against musl so they run on any distribution regardless of glibc version.
