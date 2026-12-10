@@ -135,6 +135,29 @@ func TestOpenAICompatibleSSEStreamingParser(t *testing.T) {
 	}
 }
 
+// Chat Completions gateways report usage as prompt_tokens / completion_tokens,
+// here on the chunk carrying finish_reason as the Voyah gateway does. Reading only
+// the Anthropic names left every OpenAI-compatible turn at zero tokens.
+func TestOpenAICompatibleReadsOpenAIUsageNames(t *testing.T) {
+	sseStream := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"content":"ok","role":"assistant"}}]}`,
+		`data: {"choices":[{"finish_reason":"stop","index":0,"delta":{"content":null}}],"usage":{"completion_tokens":4,"prompt_tokens":1200,"prompt_tokens_details":{"cached_tokens":1000},"total_tokens":1204}}`,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	p := NewOpenAICompatibleProvider("https://gateway.example.local", "k")
+	p.Client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(sseStream))}, nil
+	})}
+	res, err := p.StreamTurn(context.Background(), StreamRequest{Model: "claude-haiku-5.5"}, StreamCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Usage{InputTokens: 1200, CacheReadTokens: 1000, OutputTokens: 4}); res.Usage != want {
+		t.Fatalf("usage = %+v, want %+v", res.Usage, want)
+	}
+}
+
 func TestStreamingThinkingInterleavingAndPureThinkingDisconnect(t *testing.T) {
 	// 1. Interleaved Chinese text + Anthropic thinking_delta computes UTF-16 offsets accurately
 	sseInterleaved := strings.Join([]string{

@@ -448,6 +448,31 @@ func (p *OpenAICompatibleProvider) IsConfigured() bool {
 	return p != nil && strings.TrimSpace(p.APIKey) != ""
 }
 
+// openAIUsage is the usage object of a Chat Completions chunk. The OpenAI names
+// are prompt_tokens and completion_tokens; some gateways send the Anthropic
+// names instead, so both are read.
+type openAIUsage struct {
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	PromptTokensDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+}
+
+// usage converts to Usage. InputTokens is the whole prompt, cached part included.
+func (u *openAIUsage) usage() Usage {
+	if u == nil {
+		return Usage{}
+	}
+	return Usage{
+		InputTokens:     max(u.PromptTokens, u.InputTokens),
+		CacheReadTokens: u.PromptTokensDetails.CachedTokens,
+		OutputTokens:    max(u.CompletionTokens, u.OutputTokens),
+	}
+}
+
 func (p *OpenAICompatibleProvider) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCallbacks) (StreamResult, error) {
 	var msgs []map[string]any
 	if req.SystemPrompt != "" {
@@ -588,13 +613,13 @@ func (p *OpenAICompatibleProvider) StreamTurn(ctx context.Context, req StreamReq
 					} `json:"tool_calls"`
 				} `json:"delta"`
 			} `json:"choices"`
-			Usage Usage `json:"usage"`
+			Usage *openAIUsage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
 		}
-		if chunk.Usage.InputTokens > 0 || chunk.Usage.OutputTokens > 0 {
-			out.Usage = chunk.Usage
+		if u := chunk.Usage.usage(); u.InputTokens > 0 || u.OutputTokens > 0 {
+			out.Usage = u
 		}
 		for _, ch := range chunk.Choices {
 			if ch.Delta.ReasoningContent != "" {
