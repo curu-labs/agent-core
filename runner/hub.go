@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/cluster"
-	"github.com/curu-labs/agent-core/ecosystem"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/google/uuid"
@@ -79,7 +78,7 @@ type HubOptions struct {
 	PodID          string
 	PodPeerURL     string
 	Directory      cluster.RunnerDirectory
-	Authenticator  *tenant.Authenticator
+	Authenticator  tenant.TokenVerifier
 	InternalSecret string
 	PeerHTTPClient *http.Client
 }
@@ -93,7 +92,7 @@ type Hub struct {
 	podID          string
 	podPeerURL     string
 	dir            cluster.RunnerDirectory
-	authn          *tenant.Authenticator
+	authn          tenant.TokenVerifier
 	internalSecret string
 	peerClient     *http.Client
 	readyWaiters   map[string][]chan struct{}
@@ -526,9 +525,9 @@ func (h *Hub) ServeInternalForward(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(out)
 
 	case "hook.exec":
-		var p ecosystem.HookExecRequest
+		var p protocol.HookExecRequest
 		_ = json.Unmarshal(req.Params, &p)
-		var out ecosystem.HookExecResult
+		var out protocol.HookExecResult
 		if err := cr.peer.Call(r.Context(), "hook.exec", p, &out); err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -638,7 +637,7 @@ func (h *Hub) RewindWorkspace(ctx context.Context, runnerID string, params proto
 	return protocol.WorkspaceRewindResult{}, fmt.Errorf("%w: %s", ErrRunnerOffline, runnerID)
 }
 
-func (h *Hub) ExecHook(ctx context.Context, runnerID string, req ecosystem.HookExecRequest) (ecosystem.HookExecResult, error) {
+func (h *Hub) ExecHook(ctx context.Context, runnerID string, req protocol.HookExecRequest) (protocol.HookExecResult, error) {
 	if req.TimeoutMs == 0 {
 		req.TimeoutMs = 15_000
 	}
@@ -647,23 +646,23 @@ func (h *Hub) ExecHook(ctx context.Context, runnerID string, req ecosystem.HookE
 	h.mu.RUnlock()
 	if local != nil {
 		if err := h.verifyCallerInContext(ctx, local.info.OrgID, local.info.OwnerUserID, local.info.Mode); err != nil {
-			return ecosystem.HookExecResult{}, err
+			return protocol.HookExecResult{}, err
 		}
-		var out ecosystem.HookExecResult
+		var out protocol.HookExecResult
 		err := local.peer.Call(ctx, "hook.exec", req, &out)
 		return out, err
 	}
 	if h.dir != nil {
 		if route, ok, err := h.dir.GetRoute(ctx, runnerID); err == nil && ok && route.PodID != h.podID && route.PodPeerURL != "" {
 			if err := h.verifyCallerInContext(ctx, route.OrgID, route.OwnerUserID, route.Mode); err != nil {
-				return ecosystem.HookExecResult{}, err
+				return protocol.HookExecResult{}, err
 			}
-			var out ecosystem.HookExecResult
+			var out protocol.HookExecResult
 			err := h.forwardToPeerPod(ctx, route.PodPeerURL, runnerID, "hook.exec", req, &out)
 			return out, err
 		}
 	}
-	return ecosystem.HookExecResult{}, fmt.Errorf("%w: %s", ErrRunnerOffline, runnerID)
+	return protocol.HookExecResult{}, fmt.Errorf("%w: %s", ErrRunnerOffline, runnerID)
 }
 
 func (h *Hub) ExecuteTool(ctx context.Context, runnerID string, params protocol.ToolExecuteParams, onStream StreamCallback) (protocol.ToolExecuteResult, error) {

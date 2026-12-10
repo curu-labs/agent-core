@@ -9,8 +9,9 @@ import (
 // ModelResolver picks the model for a session's main loop and for compaction.
 // The engine asks once per turn (again when a turn resumes on another pod), so
 // the model never changes within a turn. A nil provider means the engine's
-// default provider; an empty model means SessionRef.Model, then
-// llm.DefaultModel. An error fails the turn (Main) or the compaction (Compact).
+// default provider; an empty model falls back to SessionRef.Model, then
+// Engine Config.DefaultModel. An error fails the turn (Main) or compaction
+// (Compact).
 type ModelResolver interface {
 	Main(ctx context.Context, s SessionRef) (llm.Provider, string, error)
 	Compact(ctx context.Context, s SessionRef) (llm.Provider, string, error)
@@ -30,11 +31,18 @@ func ValidDifficulty(d string) bool {
 }
 
 // SubagentRouter picks a subagent's model once, when it starts; the subagent
-// keeps it to the end. A profile without one gets TierRouter. A nil
-// Route.Provider or empty Route.Model falls back to the parent turn's. An error
-// fails the agent.spawn call, and the parent agent sees it as the tool result.
+// keeps it to the end. A nil Route.Provider or empty Route.Model falls back to
+// the parent turn's provider or model. An error fails the agent.spawn call, and
+// the parent agent sees it as the tool result.
 type SubagentRouter interface {
 	Route(ctx context.Context, r SubagentRequest) (Route, error)
+}
+
+// SubagentRouterFunc adapts a function to SubagentRouter.
+type SubagentRouterFunc func(ctx context.Context, r SubagentRequest) (Route, error)
+
+func (f SubagentRouterFunc) Route(ctx context.Context, r SubagentRequest) (Route, error) {
+	return f(ctx, r)
 }
 
 // SubagentRequest is what the router decides on.
@@ -60,20 +68,39 @@ type Route struct {
 	Reason   string
 }
 
-// TierRouter is the default SubagentRouter. It runs a subagent on the catalogue
-// model of its difficulty (llm.ModelForTier): light, and no difficulty at all,
-// on claude-haiku-5.5; standard on claude-sonnet-5.5; heavy on claude-opus-5.5.
-// A stuck parent moves the subagent up one tier. A parent on a user's own
-// provider keeps its model, since that provider may not serve the catalogue.
-type TierRouter struct{}
+// TierRouter routes subagents to models in an injected ModelCatalog by
+// difficulty tier (light, standard, heavy). A stuck parent moves the subagent up
+// one tier. A parent on a user's own provider keeps its model, since that
+// provider may not serve the deployment's catalogue.
+type TierRouter struct {
+	Catalog *llm.ModelCatalog
+	// DefaultDifficulty optionally chooses the baseline tier for an AgentType
+	// when the model passes no difficulty hint (e.g. Explore -> light, others ->
+	// standard). When nil, an unspecified difficulty defaults to DifficultyLight.
+	DefaultDifficulty func(agentType string) string
+}
 
-func (TierRouter) Route(_ context.Context, r SubagentRequest) (Route, error) {
+// NewTierRouter constructs a TierRouter backed by catalog.
+func NewTierRouter(catalog *llm.ModelCatalog) TierRouter {
+	return TierRouter{Catalog: catalog}
+}
+
+func (tr TierRouter) Route(_ context.Context, r SubagentRequest) (Route, error) {
 	if r.UserProvider {
 		return Route{Reason: "parent runs on the user's own provider"}, nil
 	}
+	if tr.Catalog == nil {
+		return Route{Reason: "inherited parent model"}, nil
+	}
 	tier, reason := r.Difficulty, "difficulty "+r.Difficulty
 	if !ValidDifficulty(tier) {
-		tier, reason = DifficultyLight, "no difficulty given"
+		tier = DifficultyLight
+		if tr.DefaultDifficulty != nil {
+			if candidate := tr.DefaultDifficulty(r.AgentType); ValidDifficulty(candidate) {
+				tier = candidate
+			}
+		}
+		reason = "no difficulty given"
 	}
 	if r.ParentStuck {
 		switch tier {
@@ -84,7 +111,7 @@ func (TierRouter) Route(_ context.Context, r SubagentRequest) (Route, error) {
 		}
 		reason += ", raised for a stuck parent"
 	}
-	m, ok := llm.ModelForTier(tier)
+	m, ok := tr.Catalog.ForTier(tier)
 	if !ok {
 		return Route{Reason: "no catalogue model for tier " + tier}, nil
 	}

@@ -195,7 +195,12 @@ func TestSubagents(t *testing.T) {
 }
 
 func TestOptions(t *testing.T) {
-	ws := llm.ToolSpec{Name: "WebSearch", Description: "search", InputSchema: json.RawMessage(`{"type":"object"}`)}
+	ws := scenario.Tool{
+		Spec:    llm.ToolSpec{Name: "WebSearch", Description: "search", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		Op:      "web.search",
+		Handler: scenario.HandlerFuncs{},
+		Effect:  protocol.EffectExternal,
+	}
 	extra := scenario.Tool{
 		Spec:    llm.ToolSpec{Name: "swe_propose_pr", InputSchema: json.RawMessage(`{"type":"object"}`)},
 		Handler: scenario.HandlerFuncs{},
@@ -214,8 +219,15 @@ func TestOptions(t *testing.T) {
 	if _, ok := p.Tool("EnterPlanMode"); ok {
 		t.Fatal("excluded tools are dropped")
 	}
-	if sys := p.SystemPrompt(scenario.PromptContext{Plan: true, AppendSystemPrompt: "ROLE-NOTE"}); !strings.Contains(sys, "Plan Mode Active") || !strings.Contains(sys, "ROLE-NOTE") {
-		t.Fatal("plan banner and appended prompt")
+	if sys := p.SystemPrompt(scenario.PromptContext{Plan: true, AppendSystemPrompt: "ROLE-NOTE"}); !strings.Contains(sys, "Plan Mode Active") || !strings.Contains(sys, "ROLE-NOTE") || !strings.Contains(sys, DefaultIdentity) {
+		t.Fatal("plan banner, default neutral identity, and appended prompt")
+	}
+	branded := Profile(Options{HasPrimary: true, Identity: "You are AcmeCoder.", Language: "Chinese"})
+	bsys := branded.SystemPrompt(scenario.PromptContext{
+		Snapshot: &protocol.WorkspaceSnapshotResult{WorkspaceRoot: "/repo", GitBranch: "main", VcoderMd: "Always run unit tests."},
+	})
+	if !strings.Contains(bsys, "You are AcmeCoder.") || strings.Contains(bsys, DefaultIdentity) || !strings.Contains(bsys, "Always run unit tests.") || !strings.Contains(bsys, "Always respond in Chinese.") {
+		t.Fatalf("custom identity and snapshot rendering failed:\n%s", bsys)
 	}
 }
 

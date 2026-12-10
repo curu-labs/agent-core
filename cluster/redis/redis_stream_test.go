@@ -1,4 +1,4 @@
-package cluster
+package redis
 
 import (
 	"bufio"
@@ -13,11 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/agent-core/cluster"
 	"github.com/curu-labs/agent-core/protocol"
 )
 
-// A RESP server exercises the same TCP request/response path as Redis. EVAL
-// models the atomic append; XREAD blocks until new entries or disconnection.
 type streamRedis struct {
 	mu       sync.Mutex
 	seq      map[string]uint64
@@ -132,7 +131,7 @@ func (f *streamRedis) serve(conn net.Conn) {
 		}
 	case "EVAL":
 		if args[1] == refreshRouteScript || args[1] == deleteRouteScript {
-			var current RunnerRoute
+			var current cluster.RunnerRoute
 			raw, exists := f.routes[args[3]]
 			_ = json.Unmarshal([]byte(raw), &current)
 			match := exists && current.PodID == args[4] && current.LeaseID == args[5]
@@ -166,8 +165,6 @@ func (f *streamRedis) serve(conn net.Conn) {
 		respReply(conn, entries)
 	case "XREAD":
 		key, cursor := args[len(args)-2], args[len(args)-1]
-		// The client sends one command per connection; a reader detects cleanup
-		// without making the test wait for Redis's blocking read timeout.
 		closed := make(chan struct{})
 		go func() { _, _ = rd.ReadByte(); close(closed) }()
 		for {
@@ -196,8 +193,8 @@ func (f *streamRedis) serve(conn net.Conn) {
 
 func TestRedisPeerSubscriptionPreservesSequenceAndCleansUp(t *testing.T) {
 	f := newStreamRedis(t)
-	a := NewRedisClusterBackend(f.listener.Addr().String(), "")
-	b := NewRedisClusterBackend(f.listener.Addr().String(), "")
+	a := NewBackend(f.listener.Addr().String(), "")
+	b := NewBackend(f.listener.Addr().String(), "")
 	ctx := context.Background()
 	first, err := a.Publish(ctx, "s", "t", "text_delta", map[string]any{"text": "before", "empty": []string{}})
 	if err != nil {
@@ -280,7 +277,7 @@ func TestRedisPeerSubscriptionPreservesSequenceAndCleansUp(t *testing.T) {
 
 func TestRedisReplayFailureDoesNotInventLocalSequence(t *testing.T) {
 	f := newStreamRedis(t)
-	b := NewRedisClusterBackend(f.listener.Addr().String(), "")
+	b := NewBackend(f.listener.Addr().String(), "")
 	f.listener.Close()
 	if _, err := b.ReplaySince(context.Background(), "s", 0); err == nil {
 		t.Fatal("Redis outage must not silently return local history")
@@ -289,14 +286,14 @@ func TestRedisReplayFailureDoesNotInventLocalSequence(t *testing.T) {
 
 func TestRouteLeasePreventsStaleDeleteAndRefresh(t *testing.T) {
 	f := newStreamRedis(t)
-	for _, dir := range []RunnerDirectory{NewMemoryRunnerDirectory(), NewRedisClusterBackend(f.listener.Addr().String(), "")} {
+	for _, dir := range []cluster.RunnerDirectory{cluster.NewMemoryRunnerDirectory(), NewBackend(f.listener.Addr().String(), "")} {
 		ctx := context.Background()
-		old := RunnerRoute{RunnerID: "r", PodID: "pod1", LeaseID: "old", PodPeerURL: "old"}
+		old := cluster.RunnerRoute{RunnerID: "r", PodID: "pod1", LeaseID: "old", PodPeerURL: "old"}
 		if err := dir.PutRoute(ctx, old, time.Minute); err != nil {
 			t.Fatal(err)
 		}
 		for _, newPod := range []string{"pod1", "pod2"} {
-			newRoute := RunnerRoute{RunnerID: "r", PodID: newPod, LeaseID: "new", PodPeerURL: "new"}
+			newRoute := cluster.RunnerRoute{RunnerID: "r", PodID: newPod, LeaseID: "new", PodPeerURL: "new"}
 			if err := dir.PutRoute(ctx, newRoute, time.Minute); err != nil {
 				t.Fatal(err)
 			}

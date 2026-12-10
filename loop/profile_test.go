@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/profiles/coding"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/scenario"
@@ -128,19 +128,34 @@ type profileHarness struct {
 	unsub func()
 }
 
+func codingProfiles() scenario.ProfileResolver {
+	return scenario.ProfileResolverFunc(func(_ context.Context, s scenario.SessionRef) (*scenario.Profile, error) {
+		return coding.Profile(coding.Options{HasPrimary: s.PrimaryRunnerID != ""}), nil
+	})
+}
+
+func mustNewEngine(t *testing.T, store session.Store, runners RunnerClient, prov llm.Provider, cfg Config) *Engine {
+	t.Helper()
+	if cfg.Profiles == nil {
+		cfg.Profiles = codingProfiles()
+	}
+	eng, err := NewEngine(store, runners, prov, cfg)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	return eng
+}
+
 func newProfileHarness(t *testing.T, mode protocol.PermissionMode, runners RunnerClient, prov llm.Provider, prof *scenario.Profile) *profileHarness {
 	t.Helper()
 	ctx := context.Background()
-	store, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := session.NewMemoryStore()
 	t.Cleanup(func() { store.Close() })
 	sess, err := store.CreateSession(ctx, session.SessionMeta{RunnerID: "r_primary", Model: "test-model", PermissionMode: mode})
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := NewEngine(store, runners, policy.NewBroker(), prov, Config{MaxIterations: 5, Profiles: staticProfiles(prof)})
+	eng := mustNewEngine(t, store, runners, prov, Config{MaxIterations: 5, Profiles: staticProfiles(prof)})
 	live, unsub := store.SubscribeEvents(sess.SessionID)
 	t.Cleanup(unsub)
 	return &profileHarness{t: t, store: store, sid: sess.SessionID, eng: eng, live: live, unsub: unsub}

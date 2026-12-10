@@ -16,11 +16,13 @@ import (
 	"unicode"
 
 	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/scenario"
 )
 
 const (
 	AnthropicDefaultWebSearchBaseURL = "https://api.anthropic.com"
-	AnthropicDefaultWebSearchModel   = llm.DefaultModel
+	AnthropicDefaultWebSearchModel   = "claude-haiku-5.5"
 	BraveWebSearchEndpoint           = "https://api.search.brave.com/res/v1/web/search"
 
 	anthropicWebSearchTimeout  = 90 * time.Second
@@ -239,7 +241,7 @@ func (m *WebSearchManager) ToolSpec(now time.Time) llm.ToolSpec {
 	monthYear := now.Format("January 2006")
 	return llm.ToolSpec{
 		Name: "WebSearch",
-		Description: fmt.Sprintf(`- Allows VCoder to search the web and use the results to inform responses
+		Description: fmt.Sprintf(`- Allows the assistant to search the web and use the results to inform responses
 - Provides up-to-date information for current events and recent data
 - Returns search result information formatted as search result blocks, including links as markdown hyperlinks
 - Use this tool for accessing information beyond the model's knowledge cutoff
@@ -256,6 +258,42 @@ Usage notes:
 IMPORTANT - Use the correct year in search queries:
   - The current month is %s. You MUST use this year when searching for recent information, documentation, or current events.`, monthYear),
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","minLength":2,"description":"The search query to use"},"allowed_domains":{"type":"array","items":{"type":"string"},"description":"Only include search results from these domains"},"blocked_domains":{"type":"array","items":{"type":"string"},"description":"Never include search results from these domains"}},"required":["query"],"additionalProperties":false}`),
+	}
+}
+
+// Tool returns the web.search service tool backed by m, or nil when m is nil or
+// disabled. Scenarios plug it into Profile.Tools directly; its execution marks
+// the turn as tainted because search results come from untrusted public pages.
+func (m *WebSearchManager) Tool(now time.Time) *scenario.Tool {
+	if !m.Enabled() {
+		return nil
+	}
+	return &scenario.Tool{
+		Spec:   m.ToolSpec(now),
+		Op:     "web.search",
+		Effect: protocol.EffectExternal,
+		Handler: scenario.HandlerFuncs{
+			PrepareFunc: func(_ context.Context, call scenario.ToolCall) (scenario.Preflight, error) {
+				preview, _, err := m.ValidateAndPreview(call.Arguments)
+				if err != nil {
+					return scenario.Preflight{}, err
+				}
+				return scenario.Preflight{
+					Effect:  protocol.EffectExternal,
+					Preview: &preview,
+				}, nil
+			},
+			ExecuteFunc: func(ctx context.Context, call scenario.ToolCall) (scenario.ToolResult, error) {
+				out, err := m.Execute(ctx, call.Arguments)
+				if err != nil {
+					return scenario.ToolResult{}, err
+				}
+				return scenario.ToolResult{
+					Output: out,
+					Taint:  true,
+				}, nil
+			},
+		},
 	}
 }
 

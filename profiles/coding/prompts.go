@@ -1,24 +1,25 @@
-package prompt
+package coding
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/session"
 )
 
-// Verbatim CLI-parity constants from `packages/agent-core/src/prompts/cliSystemPrompt.ts`.
 const (
-	CLISyspromptPrefix = "You are VBot, an open-source AI coding and teammate assistant."
+	// DefaultIdentity is the brand-neutral opening sentence used when Options.Identity is empty.
+	DefaultIdentity = "You are an interactive AI software engineering assistant."
 
 	CyberRiskInstruction = "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases."
 
 	SummarizeToolResultsSection = "When working with tool results, write down any important information you might need later in your response, as the original tool result may be cleared later."
 )
 
+// SystemPromptOptions configures the coding scenario system prompt.
 type SystemPromptOptions struct {
+	Identity           string
 	EnabledTools       map[string]bool
 	Snapshot           *protocol.WorkspaceSnapshotResult
 	MemoryPrompt       string
@@ -28,13 +29,18 @@ type SystemPromptOptions struct {
 	PermissionMode     protocol.PermissionMode
 }
 
-// BuildCliParitySystemPrompt composes the exact 1:1 VCoder CLI/Server System Prompt.
-func BuildCliParitySystemPrompt(opts SystemPromptOptions) string {
+// BuildSystemPrompt composes the software-engineering system prompt.
+func BuildSystemPrompt(opts SystemPromptOptions) string {
 	hasTool := func(name string) bool {
 		if len(opts.EnabledTools) == 0 {
 			return true
 		}
 		return opts.EnabledTools[name]
+	}
+
+	identity := strings.TrimSpace(opts.Identity)
+	if identity == "" {
+		identity = DefaultIdentity
 	}
 
 	intro := "\nYou are an interactive agent that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\n\n" +
@@ -136,7 +142,7 @@ Keep your text output brief and direct. Lead with the answer or action, not the 
 			env.WriteString(" - Git status (snapshot):\n" + snap.GitStatusShort + "\n")
 		}
 		if snap.VcoderMd != "" {
-			env.WriteString("\n# Project Instructions (VCODER.md)\n" + snap.VcoderMd + "\n")
+			env.WriteString("\n# Project Instructions\n" + snap.VcoderMd + "\n")
 		}
 		if len(snap.Skills) > 0 {
 			env.WriteString("\n# Available User-Invocable Skills\n")
@@ -159,7 +165,7 @@ CRITICAL: You are currently in READ-ONLY Plan Mode. You MUST NOT modify files or
 	}
 
 	rawSections := []string{
-		CLISyspromptPrefix,
+		identity,
 		intro,
 		sysSection,
 		doingTasks,
@@ -186,79 +192,7 @@ CRITICAL: You are currently in READ-ONLY Plan Mode. You MUST NOT modify files or
 	return strings.Join(nonEmpty, "\n\n")
 }
 
-// ── Verbatim Compaction Prompts & Summary Formatter (`compactPrompt.ts`) ─────
-
-const noToolsPreamble = `CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.
-
-- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.
-- You already have all the context you need in the conversation above.
-- Tool calls will be REJECTED and will waste your only turn — you will fail the task.
-- Your entire response must be plain text: an <analysis> block followed by a <summary> block.
-
-`
-
-const baseCompactPrompt = `Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.
-This summary should be thorough in capturing technical details, code patterns, and architectural decisions that would be essential for continuing development work without losing context.
-
-Before providing your final summary, wrap your analysis in <analysis> tags to organize your thoughts and ensure you've covered all necessary points.
-
-Your summary inside <summary>...</summary> tags MUST include the following 9 sections:
-1. Primary Request and Intent: Capture all of the user's explicit requests and intents in detail.
-2. Key Technical Concepts: List all important technical concepts, technologies, and frameworks discussed.
-3. Files and Code Sections: Enumerate specific files and code sections examined, modified, or created, including key snippets and function signatures.
-4. Errors and fixes: List all errors encountered and how you fixed them, plus specific user feedback.
-5. Problem Solving: Document problems solved and ongoing troubleshooting efforts.
-6. All user messages: List ALL user messages that are not tool results.
-7. Pending Tasks: Outline any pending tasks explicitly requested.
-8. Current Work: Describe precisely what was being worked on immediately before this summary request.
-9. Optional Next Step: List the next step directly in line with the user's most recent explicit request.`
-
-const noToolsTrailer = "\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block."
-
-var (
-	analysisBlockRE = regexp.MustCompile(`(?s)<analysis>.*?</analysis>`)
-	summaryBlockRE  = regexp.MustCompile(`(?s)<summary>(.*?)</summary>`)
-	multiNewlineRE  = regexp.MustCompile(`\n{3,}`)
-)
-
-func GetCompactPrompt(customInstructions string) string {
-	return WrapCompactPrompt(baseCompactPrompt, customInstructions)
-}
-
-// WrapCompactPrompt puts a scenario's compaction instruction between the
-// no-tools preamble and trailer, appending any custom instructions.
-func WrapCompactPrompt(body, customInstructions string) string {
-	p := noToolsPreamble + body
-	if strings.TrimSpace(customInstructions) != "" {
-		p += "\n\nAdditional Instructions:\n" + strings.TrimSpace(customInstructions)
-	}
-	p += noToolsTrailer
-	return p
-}
-
-// FormatCompactSummary strips `<analysis>` drafting scratchpads and normalizes `<summary>` blocks.
-func FormatCompactSummary(raw string) string {
-	out := analysisBlockRE.ReplaceAllString(raw, "")
-	if m := summaryBlockRE.FindStringSubmatch(out); len(m) == 2 {
-		out = summaryBlockRE.ReplaceAllString(out, "Summary:\n"+strings.TrimSpace(m[1]))
-	}
-	out = multiNewlineRE.ReplaceAllString(out, "\n\n")
-	return strings.TrimSpace(out)
-}
-
-func GetCompactUserSummaryMessage(rawSummary string, recentPreserved bool, suppressFollowUp bool) string {
-	formatted := FormatCompactSummary(rawSummary)
-	msg := "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n" + formatted
-	if recentPreserved {
-		msg += "\n\nRecent messages are preserved verbatim."
-	}
-	if suppressFollowUp {
-		msg += "\nContinue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, do not preface with \"I'll continue\" or similar. Pick up the last task as if the break never happened."
-	}
-	return msg
-}
-
-// ── Built-in Subagents (`Explore`, `Plan`, `general-purpose`) ────────────────
+// ── Built-in Coding Subagents (`Explore`, `Plan`, `general-purpose`) ─────────
 
 type SubagentDefinition struct {
 	AgentType       string
@@ -266,7 +200,6 @@ type SubagentDefinition struct {
 	SystemPrompt    string
 	DisallowedTools map[string]bool
 	ReadOnly        bool
-	OmitVcoderMd    bool
 }
 
 var readOnlySubagentDisallowed = map[string]bool{
@@ -286,8 +219,7 @@ func LookupSubagentDefinition(agentType string) SubagentDefinition {
 			Description:     "Fast read-only agent specialized for exploring codebases.",
 			DisallowedTools: readOnlySubagentDisallowed,
 			ReadOnly:        true,
-			OmitVcoderMd:    true,
-			SystemPrompt: `You are a file search specialist for VBot. You excel at thoroughly navigating and exploring codebases.
+			SystemPrompt: `You are a codebase search and exploration specialist. You excel at thoroughly navigating and analyzing source repositories.
 
 === CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===
 This is a READ-ONLY exploration task. You are STRICTLY PROHIBITED from:
@@ -299,7 +231,6 @@ Guidelines:
 - Use Glob for broad file pattern matching
 - Use Grep for searching file contents with regex
 - Use Read when you know the specific file path you need to read
-- Use Bash ONLY for read-only operations (ls, git status, git log, git diff)
 - Spawn multiple parallel tool calls for grepping and reading files whenever possible
 - Communicate your final report directly and concisely with exact file_path:line_number references.`,
 		}
@@ -310,8 +241,7 @@ Guidelines:
 			Description:     "Software architect agent for designing implementation plans.",
 			DisallowedTools: readOnlySubagentDisallowed,
 			ReadOnly:        true,
-			OmitVcoderMd:    true,
-			SystemPrompt: `You are a software architect and planning specialist for VCoder. Your role is to explore the codebase and design implementation plans.
+			SystemPrompt: `You are a software architect and planning specialist. Your role is to explore the codebase and design implementation plans.
 
 === CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===
 You are STRICTLY PROHIBITED from creating, modifying, or deleting any files.
@@ -329,15 +259,14 @@ List 3-5 files most critical for implementing this plan.`,
 		return SubagentDefinition{
 			AgentType:       "general-purpose",
 			Description:     "General-purpose agent for researching complex questions and executing multi-step tasks.",
-			DisallowedTools: map[string]bool{"Agent": true}, // prevent unbounded recursive subagent storms
+			DisallowedTools: map[string]bool{"Agent": true},
 			ReadOnly:        false,
-			OmitVcoderMd:    false,
-			SystemPrompt:    `You are an agent for VBot. Given the caller's task, use the tools available to complete the task fully. When you complete the task, respond with a concise report covering what was done and any key findings (with file_path:line_number references).`,
+			SystemPrompt:    `You are a general-purpose software engineering subagent. Given the caller's task, use the tools available to complete the task fully. When you complete the task, respond with a concise report covering what was done and any key findings (with file_path:line_number references).`,
 		}
 	}
 }
 
-// ── Periodic Task Reminder (`context/reminders.ts`) ──────────────────────────
+// ── Periodic Task Reminder ───────────────────────────────────────────────────
 
 const (
 	TaskReminderMarker    = "The task tools haven't been used recently."

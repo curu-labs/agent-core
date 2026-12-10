@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/session"
@@ -32,10 +31,7 @@ func (c *capRunner) ExecuteTool(ctx context.Context, runnerID string, p protocol
 
 func TestModelSeesOnlyRunnerSupportedToolsAndWireIsCanonical(t *testing.T) {
 	ctx := context.Background()
-	store, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := session.NewMemoryStore()
 	defer store.Close()
 	sess, err := store.CreateSession(ctx, session.SessionMeta{RunnerID: "r_ro", Model: "m", PermissionMode: protocol.PermissionModeBypass})
 	if err != nil {
@@ -54,7 +50,7 @@ func TestModelSeesOnlyRunnerSupportedToolsAndWireIsCanonical(t *testing.T) {
 		},
 		func(llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{Text: "done"}, nil },
 	)
-	eng := NewEngine(store, rn, policy.NewBroker(), provider, Config{MaxIterations: 4})
+	eng := mustNewEngine(t, store, rn, provider, Config{MaxIterations: 4})
 	ch, unsub := store.SubscribeEvents(sess.SessionID)
 	defer unsub()
 	if _, err := eng.Submit(ctx, protocol.TurnSubmitParams{SessionID: sess.SessionID, Prompt: "read"}); err != nil {

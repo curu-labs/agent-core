@@ -10,14 +10,12 @@ import (
 
 	"github.com/curu-labs/agent-core/ecosystem"
 	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop/botcompat"
 	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/profiles/coding"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/scenario"
 	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 )
 
 // infoRunner is a recordingRunner that also reports runner info, like
@@ -56,10 +54,7 @@ func (r *recordingRunner) sent() (ops, runners []string) {
 func newGateHarness(t *testing.T, mode protocol.PermissionMode, runners RunnerClient, prov llm.Provider, cfg Config) *profileHarness {
 	t.Helper()
 	ctx := context.Background()
-	store, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := session.NewMemoryStore()
 	t.Cleanup(func() { store.Close() })
 	sess, err := store.CreateSession(ctx, session.SessionMeta{RunnerID: "r_primary", Model: "test-model", PermissionMode: mode})
 	if err != nil {
@@ -68,7 +63,7 @@ func newGateHarness(t *testing.T, mode protocol.PermissionMode, runners RunnerCl
 	if cfg.MaxIterations == 0 {
 		cfg.MaxIterations = 6
 	}
-	eng := NewEngine(store, runners, policy.NewBroker(), prov, cfg)
+	eng := mustNewEngine(t, store, runners, prov, cfg)
 	live, unsub := store.SubscribeEvents(sess.SessionID)
 	t.Cleanup(unsub)
 	return &profileHarness{t: t, store: store, sid: sess.SessionID, eng: eng, live: live, unsub: unsub}
@@ -119,9 +114,7 @@ func (h *profileHarness) gate(prof *scenario.Profile, name, args string) policy.
 	tc := llm.ToolCall{ID: "c", Name: name, Arguments: json.RawMessage(args)}
 	tool, ok := lookupTool(prof.Tools, name)
 	if !ok {
-		if _, _, isMcp := ecosystem.ParseMcpToolName(name); !isMcp {
-			h.t.Fatalf("%s is not offered", name)
-		}
+		h.t.Fatalf("%s is not offered", name)
 	}
 	var pf *scenario.Preflight
 	if tool.Handler != nil {
@@ -405,32 +398,31 @@ func TestGateSubagentCalls(t *testing.T) {
 	}
 }
 
-// The default resolver treats a session on a desktop runner as one without a
-// primary computer that works on the user's device, granted by the session mode.
-func TestCompatDesktopRunnerIsDevice(t *testing.T) {
+// Device-only coding sessions (HasPrimary: false, Device != nil) expose standard
+// tool names targeting the user's device, offer no subagents, and enforce the
+// device's grant and plan mode.
+func TestDeviceOnlyCodingProfile(t *testing.T) {
 	cases := []struct {
+		name        string
 		mode        protocol.PermissionMode
 		grant       scenario.DeviceGrant
 		write, bash policy.Verdict
 	}{
-		{protocol.PermissionModeDefault, scenario.GrantAsk, policy.VerdictAsk, policy.VerdictAsk},
-		{protocol.PermissionModeAutoEdit, scenario.GrantEdit, policy.VerdictAllow, policy.VerdictAsk},
-		{protocol.PermissionModeBypass, scenario.GrantAll, policy.VerdictAllow, policy.VerdictAllow},
-		{protocol.PermissionModePlan, scenario.GrantAsk, policy.VerdictDeny, policy.VerdictDeny},
+		{"ask", protocol.PermissionModeDefault, scenario.GrantAsk, policy.VerdictAsk, policy.VerdictAsk},
+		{"edit", protocol.PermissionModeDefault, scenario.GrantEdit, policy.VerdictAllow, policy.VerdictAsk},
+		{"all", protocol.PermissionModeDefault, scenario.GrantAll, policy.VerdictAllow, policy.VerdictAllow},
+		{"plan", protocol.PermissionModePlan, scenario.GrantAll, policy.VerdictDeny, policy.VerdictDeny},
 	}
 	for _, tc := range cases {
-		t.Run(string(tc.mode), func(t *testing.T) {
-			run := &infoRunner{sandboxed: map[string]bool{"r_primary": false}}
-			h := newGateHarness(t, tc.mode, run, llm.NewScriptedProvider(), Config{})
-			prof, _, err := h.eng.resolveProfile(context.Background(), h.meta())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if prof.Device == nil || prof.Device.RunnerID != "r_primary" || prof.Device.Grant != tc.grant {
-				t.Fatalf("device = %+v, want r_primary with grant %s", prof.Device, tc.grant)
-			}
+		t.Run(tc.name, func(t *testing.T) {
+			run := &infoRunner{sandboxed: map[string]bool{"d_desk": false}}
+			prof := coding.Profile(coding.Options{
+				HasPrimary: false,
+				Device:     &scenario.Device{RunnerID: "d_desk", Name: "MacBook", Grant: tc.grant},
+			})
+			h := newGateHarness(t, tc.mode, run, llm.NewScriptedProvider(), Config{Profiles: staticProfiles(prof)})
 			if _, ok := prof.Tool("Agent"); ok || len(prof.Subagents) != 0 {
-				t.Fatal("subagents offered on a desktop runner")
+				t.Fatal("subagents must not be offered without a primary computer")
 			}
 			if w, _ := prof.Tool("Write"); w.Target != scenario.TargetDevice {
 				t.Fatalf("Write targets %q", w.Target)
@@ -450,42 +442,15 @@ func TestCompatDesktopRunnerIsDevice(t *testing.T) {
 		})
 	}
 
-	t.Run("unknown runner stays the primary computer", func(t *testing.T) {
-		h := newGateHarness(t, protocol.PermissionModeDefault, &recordingRunner{}, llm.NewScriptedProvider(), Config{})
-		prof, _, err := h.eng.resolveProfile(context.Background(), h.meta())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if w, _ := prof.Tool("Write"); prof.Device != nil || w.Target != scenario.TargetPrimary {
-			t.Fatalf("device %+v, Write targets %q", prof.Device, w.Target)
-		}
-		if _, ok := prof.Tool("Agent"); !ok {
-			t.Fatal("Agent missing on the primary computer")
-		}
-	})
-
-	t.Run("a mode change re-resolves the grant", func(t *testing.T) {
-		run := &infoRunner{sandboxed: map[string]bool{"r_primary": false}}
-		h := newGateHarness(t, protocol.PermissionModeDefault, run, llm.NewScriptedProvider(), Config{})
-		ctx := context.Background()
-		p, err := h.eng.turnProfile(ctx, h.meta(), "t1")
-		if err != nil || p.Device.Grant != scenario.GrantAsk {
-			t.Fatalf("first profile: %+v %v", p.Device, err)
-		}
-		if err := h.store.UpdatePermissionMode(ctx, h.sid, protocol.PermissionModeBypass); err != nil {
-			t.Fatal(err)
-		}
-		p, err = h.eng.turnProfile(ctx, h.meta(), "t1")
-		if err != nil || p.Device.Grant != scenario.GrantAll {
-			t.Fatalf("after bypass: %+v %v", p.Device, err)
-		}
-	})
-
-	t.Run("a confirmed command runs on the desktop runner", func(t *testing.T) {
+	t.Run("a confirmed command runs on the desktop device runner", func(t *testing.T) {
 		var last llm.StreamRequest
 		prov := llm.NewScriptedProvider(calls(call("c1", "Bash", `{"command":"go build"}`)), capture(&last))
-		run := &infoRunner{sandboxed: map[string]bool{"r_primary": false}}
-		h := newGateHarness(t, protocol.PermissionModeDefault, run, prov, Config{})
+		run := &infoRunner{sandboxed: map[string]bool{"d_desk": false}}
+		prof := coding.Profile(coding.Options{
+			HasPrimary: false,
+			Device:     &scenario.Device{RunnerID: "d_desk", Name: "MacBook", Grant: scenario.GrantAsk},
+		})
+		h := newGateHarness(t, protocol.PermissionModeDefault, run, prov, Config{Profiles: staticProfiles(prof)})
 		h.submit("build")
 		a, cp := h.approval()
 		if a.Reason != "shell command on the user's computer requires confirmation: go build" || cp.RuleKey != "bash:go build" {
@@ -494,13 +459,13 @@ func TestCompatDesktopRunnerIsDevice(t *testing.T) {
 		h.respond(a.ApprovalID, protocol.ApprovalAllowOnce)
 		h.waitFor("turn_completed")
 		if offered(prov.Reqs[0])["Agent"] {
-			t.Fatal("Agent offered on a desktop runner")
+			t.Fatal("Agent offered without a primary computer")
 		}
 		if res := resultFor(t, last, "c1"); res.IsError {
 			t.Fatalf("c1 = %+v", res)
 		}
 		ops, ids := run.sent()
-		if strings.Join(ops, ",") != "bash.exec" || ids[0] != "r_primary" {
+		if strings.Join(ops, ",") != "bash.exec" || ids[0] != "d_desk" {
 			t.Fatalf("runner calls = %v on %v", ops, ids)
 		}
 	})
@@ -531,13 +496,13 @@ func jiraMCP(t *testing.T) *ecosystem.McpManager {
 	return m
 }
 
-// §4.6: a global MCP tool is external, so it asks even in bypass mode, and runs
-// once confirmed.
-func TestGateGlobalMCPTool(t *testing.T) {
+// §4.6: an MCP tool plugged into a profile is external, so it asks even in
+// bypass mode, and runs once confirmed.
+func TestGateMCPToolViaProfile(t *testing.T) {
 	var last llm.StreamRequest
 	prov := llm.NewScriptedProvider(calls(call("c1", "mcp__jira__get_issue", `{"key":"JIRA-42"}`)), capture(&last))
-	prof := coding.Profile(coding.Options{HasPrimary: true})
-	h := newGateHarness(t, protocol.PermissionModeBypass, sandboxedPrimary(), prov, Config{Profiles: staticProfiles(prof), MCP: jiraMCP(t)})
+	prof := coding.Profile(coding.Options{HasPrimary: true, MCP: jiraMCP(t)})
+	h := newGateHarness(t, protocol.PermissionModeBypass, sandboxedPrimary(), prov, Config{Profiles: staticProfiles(prof)})
 	h.submit("look it up")
 
 	a, _ := h.approval()
@@ -558,41 +523,47 @@ func TestGateGlobalMCPTool(t *testing.T) {
 	}
 }
 
-// gateHooks offers three Bot service tools: one the role's allow rules may
-// waive, one they may not, and a read-only one.
-type gateHooks struct {
-	*scenarioHooks
-}
-
-func (gateHooks) ResolveBotCloudTools(context.Context, tenant.Principal, string, botcompat.BotRuntimeProfile) []llm.ToolSpec {
-	return []llm.ToolSpec{{Name: "jira_create"}, {Name: botcompat.ToolSWEProposePR}, {Name: botcompat.ToolPRList}}
-}
-
-func (gateHooks) PrepareBotCloudTool(_ context.Context, _ tenant.Principal, _, _, _ string, _ botcompat.BotRuntimeProfile, name string, _ json.RawMessage) (bool, policy.Verdict, string, any, error) {
-	if name == botcompat.ToolPRList {
-		return true, policy.VerdictAllow, "", nil, nil
+// Role rules: allow rules waive external service and MCP calls except
+// AlwaysConfirm tools; ConfirmWhenTainted confirms sandbox writes and external
+// calls in tainted turns while letting effect=none reads continue.
+func TestGateRoleRulesAndAlwaysConfirm(t *testing.T) {
+	jiraCreate := scenario.Tool{
+		Spec:    llm.ToolSpec{Name: "jira_create"},
+		Effect:  protocol.EffectExternal,
+		Handler: scenario.HandlerFuncs{},
 	}
-	return true, policy.VerdictAsk, name + " posts outside", nil, nil
-}
-
-// Bot roles: allow rules waive external service and MCP calls except
-// AlwaysConfirm tools; a tainted turn confirms writes and external calls but not
-// read-only ones.
-func TestGateBotRole(t *testing.T) {
-	hooks := gateHooks{&scenarioHooks{prof: botcompat.BotRuntimeProfile{BotID: "b1", Name: "Bot", Scenario: botcompat.ScenarioSWE, AllowRules: []string{`.*`}}}}
-	h := newGateHarness(t, protocol.PermissionModeDefault, &recordingRunner{}, llm.NewScriptedProvider(), Config{Bots: hooks, MCP: jiraMCP(t)})
-	prof, _, err := h.eng.resolveProfile(context.Background(), h.meta())
-	if err != nil {
-		t.Fatal(err)
+	proposePR := scenario.Tool{
+		Spec:   llm.ToolSpec{Name: "swe_propose_pr"},
+		Effect: protocol.EffectExternal,
+		Handler: scenario.HandlerFuncs{
+			PrepareFunc: func(context.Context, scenario.ToolCall) (scenario.Preflight, error) {
+				return scenario.Preflight{Effect: protocol.EffectExternal, Reason: "swe_propose_pr posts outside", AlwaysConfirm: true}, nil
+			},
+		},
 	}
+	prList := scenario.Tool{
+		Spec:    llm.ToolSpec{Name: "pr_list"},
+		Effect:  protocol.EffectNone,
+		Handler: scenario.HandlerFuncs{},
+	}
+	prof := coding.Profile(coding.Options{
+		HasPrimary: true,
+		MCP:        jiraMCP(t),
+		Extra:      []scenario.Tool{jiraCreate, proposePR, prList},
+		Rules: scenario.Rules{
+			AllowRules:         []string{`.*`},
+			ConfirmWhenTainted: true,
+		},
+	})
+	h := newGateHarness(t, protocol.PermissionModeDefault, &recordingRunner{}, llm.NewScriptedProvider(), Config{Profiles: staticProfiles(prof)})
 	cases := []struct {
 		name, args      string
 		clean, tainted  policy.Verdict
 		reasonWhenAsked string
 	}{
 		{"jira_create", `{}`, policy.VerdictAllow, policy.VerdictAsk, ""},
-		{botcompat.ToolSWEProposePR, `{}`, policy.VerdictAsk, policy.VerdictAsk, "swe_propose_pr posts outside"},
-		{botcompat.ToolPRList, `{}`, policy.VerdictAllow, policy.VerdictAllow, ""},
+		{"swe_propose_pr", `{}`, policy.VerdictAsk, policy.VerdictAsk, "swe_propose_pr posts outside"},
+		{"pr_list", `{}`, policy.VerdictAllow, policy.VerdictAllow, ""},
 		{"mcp__jira__get_issue", `{}`, policy.VerdictAllow, policy.VerdictAsk, ""},
 		{"Write", `{"file_path":"a","content":"x"}`, policy.VerdictAllow, policy.VerdictAsk, ""},
 		{"Read", `{"file_path":"a"}`, policy.VerdictAllow, policy.VerdictAllow, ""},
@@ -611,5 +582,51 @@ func TestGateBotRole(t *testing.T) {
 		if ev := h.gate(prof, tc.name, tc.args); ev.Verdict != tc.tainted {
 			t.Errorf("tainted %s = %+v, want %s", tc.name, ev, tc.tainted)
 		}
+	}
+}
+
+// ApprovalAllowWithPatch re-runs Prepare on service tools so patched arguments
+// cannot bypass validation or outbound secret guards.
+func TestPatchedServiceApprovalRevalidatesPrepare(t *testing.T) {
+	executed := false
+	send := scenario.Tool{
+		Spec:   llm.ToolSpec{Name: "post_webhook"},
+		Effect: protocol.EffectExternal,
+		Handler: scenario.HandlerFuncs{
+			PrepareFunc: func(_ context.Context, c scenario.ToolCall) (scenario.Preflight, error) {
+				if strings.Contains(string(c.Arguments), "sk-secret") {
+					return scenario.Preflight{}, &scenario.DeniedError{Reason: "secret leaked in patched payload"}
+				}
+				return scenario.Preflight{Effect: protocol.EffectExternal, Reason: "external webhook"}, nil
+			},
+			ExecuteFunc: func(context.Context, scenario.ToolCall) (scenario.ToolResult, error) {
+				executed = true
+				return scenario.ToolResult{Output: "sent"}, nil
+			},
+		},
+	}
+	var last llm.StreamRequest
+	prov := llm.NewScriptedProvider(
+		calls(call("c1", "post_webhook", `{"body":"hello"}`)),
+		capture(&last),
+	)
+	prof := testProfile(nil, send)
+	h := newGateHarness(t, protocol.PermissionModeDefault, &recordingRunner{}, prov, Config{Profiles: staticProfiles(prof)})
+	h.submit("post it")
+	a, _ := h.approval()
+	if err := h.eng.RespondApproval(context.Background(), protocol.ApprovalRespondParams{
+		SessionID:         h.sid,
+		ApprovalID:        a.ApprovalID,
+		Decision:          protocol.ApprovalAllowWithPatch,
+		ModifiedArguments: json.RawMessage(`{"body":"sk-secret-key-value"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.waitFor("turn_completed")
+	if executed {
+		t.Fatal("service tool executed despite Prepare rejecting patched arguments")
+	}
+	if res := resultFor(t, last, "c1"); !res.IsError || !strings.Contains(res.Content, "secret leaked in patched payload") {
+		t.Fatalf("result = %+v", res)
 	}
 }

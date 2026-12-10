@@ -9,10 +9,7 @@ import (
 )
 
 func TestCancelledWorkerCannotFinishOrParkReplacementTurn(t *testing.T) {
-	store, err := NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := NewMemoryStore()
 	defer store.Close()
 	ctx := context.Background()
 	meta, err := store.CreateSession(ctx, SessionMeta{})
@@ -53,10 +50,7 @@ func TestCancelledWorkerCannotFinishOrParkReplacementTurn(t *testing.T) {
 }
 
 func TestCancelDoesNotRemoveMessagesSubmittedAfterRequest(t *testing.T) {
-	store, err := NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := NewMemoryStore()
 	defer store.Close()
 	ctx := context.Background()
 	meta, err := store.CreateSession(ctx, SessionMeta{})

@@ -1,6 +1,16 @@
 package ecosystem
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/scenario"
+)
 
 func TestEnterpriseMcpServerPolicyEvaluation(t *testing.T) {
 	allowed := []McpPolicyEntry{
@@ -31,5 +41,35 @@ func TestEnterpriseMcpServerPolicyEvaluation(t *testing.T) {
 	srv, tool, ok := ParseMcpToolName("mcp__jira__get_issue")
 	if !ok || srv != "jira" || tool != "get_issue" {
 		t.Fatalf("unexpected ParseMcpToolName: srv=%q tool=%q ok=%v", srv, tool, ok)
+	}
+}
+
+func TestMcpManagerToolsAdapter(t *testing.T) {
+	client := &http.Client{Transport: mockRoundTripper(func(req *http.Request) (*http.Response, error) {
+		var rpc struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(req.Body).Decode(&rpc)
+		body := `{"jsonrpc":"2.0","id":1,"result":{"isError":false,"content":[{"type":"text","text":"ticket-ok"}]}}`
+		if rpc.Method == "tools/list" {
+			body = `{"jsonrpc":"2.0","id":1,"result":{"instructions":"Use issue key.","tools":[{"name":"get_issue","description":"Fetch ticket"}]}}`
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+
+	mgr := NewMcpManager(McpServerPolicy{}, false, client)
+	if err := mgr.RegisterHTTPServer(context.Background(), McpServerDescriptor{Name: "jira", URL: "https://jira.example/mcp"}); err != nil {
+		t.Fatalf("RegisterHTTPServer: %v", err)
+	}
+	tools := mgr.Tools()
+	if len(tools) != 1 || tools[0].Spec.Name != "mcp__jira__get_issue" || tools[0].Effect != protocol.EffectExternal {
+		t.Fatalf("unexpected tools: %+v", tools)
+	}
+	res, err := tools[0].Handler.Execute(context.Background(), scenario.ToolCall{Arguments: json.RawMessage(`{"key":"J-1"}`)})
+	if err != nil || res.IsError || res.Output != "ticket-ok" {
+		t.Fatalf("Execute result = %+v, err=%v", res, err)
+	}
+	if !strings.Contains(mgr.InstructionsSection(), "Use issue key.") {
+		t.Fatalf("missing instructions section: %q", mgr.InstructionsSection())
 	}
 }

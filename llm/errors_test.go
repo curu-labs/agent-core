@@ -78,7 +78,7 @@ func TestProvidersReturnStatusError(t *testing.T) {
 	oai := NewOpenAICompatibleProvider("http://x", "k")
 	oai.Client = client
 	for name, p := range map[string]Provider{"anthropic": anth, "openai-compat": oai} {
-		_, err := p.StreamTurn(context.Background(), StreamRequest{}, StreamCallbacks{})
+		_, err := p.StreamTurn(context.Background(), StreamRequest{Model: "test-model"}, StreamCallbacks{})
 		var se *StatusError
 		if !errors.As(err, &se) || se.StatusCode != 429 || se.RetryAfter != 4*time.Second || err.Error() != name+" status 429: rate limited" {
 			t.Fatalf("%s: err = %v (%+v)", name, err, se)

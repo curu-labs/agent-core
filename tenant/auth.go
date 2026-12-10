@@ -53,6 +53,34 @@ func FromContext(ctx context.Context) Principal {
 	return DefaultDevPrincipal()
 }
 
+// TokenVerifier authenticates bearer/device tokens into a tenant Principal.
+// Business control planes can supply their own OIDC, API-key, or session verifier
+// via TokenVerifierFunc, or reuse the built-in HMAC-SHA256 Authenticator.
+type TokenVerifier interface {
+	Enabled() bool
+	VerifyBearer(rawAuthHeaderOrToken string) (Principal, error)
+}
+
+// TokenVerifierFunc adapts a custom token verification function (receiving the
+// stripped bearer token string) into an always-enabled TokenVerifier.
+type TokenVerifierFunc func(token string) (Principal, error)
+
+func (f TokenVerifierFunc) Enabled() bool { return f != nil }
+
+func (f TokenVerifierFunc) VerifyBearer(rawAuthHeaderOrToken string) (Principal, error) {
+	if f == nil {
+		return DefaultDevPrincipal(), nil
+	}
+	tok := strings.TrimSpace(rawAuthHeaderOrToken)
+	if strings.HasPrefix(strings.ToLower(tok), "bearer ") {
+		tok = strings.TrimSpace(tok[7:])
+	}
+	if tok == "" {
+		return Principal{}, ErrUnauthorized
+	}
+	return f(tok)
+}
+
 // Authenticator verifies HMAC-SHA256 signed JWTs (for Web/Desktop/CLI users and Runner devices).
 // When `secret` is empty (local dev/single-user mode), unauthenticated requests map to `DefaultDevPrincipal()`.
 type Authenticator struct {
@@ -131,7 +159,23 @@ func (a *Authenticator) VerifyBearer(rawAuthHeaderOrToken string) (Principal, er
 	return p, nil
 }
 
-// ── 1000+ User Concurrency & Token-Bucket Rate Limiter ───────────────────────
+// ── Pluggable Quota Limiter Interface & Shared Token-Bucket Implementation ───
+
+// QuotaLimiter gates turn concurrency and records model token consumption.
+// Deployments that enforce budgets via scenario.Lifecycle can leave Config.Limiter
+// nil (which uses NoopLimiter), or plug in NewLimiter / a distributed limiter.
+type QuotaLimiter interface {
+	AcquireTurnSlot(p Principal) (release func(), err error)
+	RecordTokens(p Principal, tokens int)
+}
+
+type noopLimiter struct{}
+
+func (noopLimiter) AcquireTurnSlot(Principal) (func(), error) { return func() {}, nil }
+func (noopLimiter) RecordTokens(Principal, int)               {}
+
+// NoopLimiter returns a QuotaLimiter that imposes no concurrency or token caps.
+func NoopLimiter() QuotaLimiter { return noopLimiter{} }
 
 type QuotaConfig struct {
 	MaxConcurrentTurnsPerUser int

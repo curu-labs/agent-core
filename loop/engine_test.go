@@ -11,7 +11,7 @@ import (
 
 	"github.com/curu-labs/agent-core/ecosystem"
 	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/profiles/coding"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/session"
@@ -34,12 +34,18 @@ func (f *fakeRunner) ExecuteTool(ctx context.Context, runnerID string, params pr
 	}, nil
 }
 
+func TestNewEngineRequiresStoreAndProfiles(t *testing.T) {
+	if _, err := NewEngine(nil, &fakeRunner{}, llm.NewScriptedProvider(), Config{Profiles: codingProfiles()}); err != ErrStoreRequired {
+		t.Fatalf("expected ErrStoreRequired, got %v", err)
+	}
+	if _, err := NewEngine(session.NewMemoryStore(), &fakeRunner{}, llm.NewScriptedProvider(), Config{}); err != ErrProfilesRequired {
+		t.Fatalf("expected ErrProfilesRequired, got %v", err)
+	}
+}
+
 func TestLoopBreakerAndAutoCompaction(t *testing.T) {
 	ctx := context.Background()
-	store, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := session.NewMemoryStore()
 	defer store.Close()
 
 	sess, err := store.CreateSession(ctx, session.SessionMeta{
@@ -83,7 +89,7 @@ func TestLoopBreakerAndAutoCompaction(t *testing.T) {
 	)
 
 	fr := &fakeRunner{}
-	eng := NewEngine(store, fr, policy.NewBroker(), provider, Config{
+	eng := mustNewEngine(t, store, fr, provider, Config{
 		MaxIterations:       10,
 		AutoCompactTokenCap: 1000, // Low threshold to verify autocompact triggers
 	})
@@ -130,10 +136,7 @@ func (f roundTripFn) RoundTrip(req *http.Request) (*http.Response, error) { retu
 
 func TestPureThinkingCompletionForkAndPrematureDisconnect(t *testing.T) {
 	ctx := context.Background()
-	store, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := session.NewMemoryStore()
 	defer store.Close()
 
 	sess, err := store.CreateSession(ctx, session.SessionMeta{
@@ -171,7 +174,7 @@ func TestPureThinkingCompletionForkAndPrematureDisconnect(t *testing.T) {
 		cutOff, cutOff, cutOff, cutOff,
 	)
 
-	eng := NewEngine(store, &fakeRunner{}, policy.NewBroker(), provider, Config{})
+	eng := mustNewEngine(t, store, &fakeRunner{}, provider, Config{})
 	eng.modelRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
 	ch, unsub := store.SubscribeEvents(sess.SessionID)
 	defer unsub()
@@ -266,10 +269,7 @@ turn2Done:
 
 func TestCloudWebSearchApprovalAndExecution(t *testing.T) {
 	ctx := context.Background()
-	store, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := session.NewMemoryStore()
 	defer store.Close()
 
 	sess, err := store.CreateSession(ctx, session.SessionMeta{
@@ -329,7 +329,8 @@ func TestCloudWebSearchApprovalAndExecution(t *testing.T) {
 		},
 	)
 
-	eng := NewEngine(store, &fakeRunner{}, policy.NewBroker(), provider, Config{WebSearch: wsMgr})
+	prof := coding.Profile(coding.Options{HasPrimary: true, WebSearch: wsMgr.Tool(time.Time{})})
+	eng := mustNewEngine(t, store, &fakeRunner{}, provider, Config{Profiles: staticProfiles(prof)})
 	ch, unsub := store.SubscribeEvents(sess.SessionID)
 	defer unsub()
 

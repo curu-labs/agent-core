@@ -176,12 +176,7 @@ func MatchRequireRule(args json.RawMessage, requireRules []string) (string, bool
 	if json.Unmarshal(args, &parsed) == nil && parsed.Command != "" {
 		haystack = parsed.Command
 	}
-	for _, pat := range requireRules {
-		if re, err := regexp.Compile(pat); err == nil && re.MatchString(haystack) {
-			return pat, true
-		}
-	}
-	return "", false
+	return MatchAnyPattern(requireRules, haystack)
 }
 
 // SensitivePath reports the normalised target of a file write when it is

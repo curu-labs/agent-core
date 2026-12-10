@@ -3,7 +3,7 @@
   "model_names": [
     "WebSearch"
   ],
-  "executor": "engine",
+  "executor": "service",
   "capability": "",
   "since": "1.0",
   "effect": "external",

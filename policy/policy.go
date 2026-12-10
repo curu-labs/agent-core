@@ -24,17 +24,6 @@ type Evaluation struct {
 	RuleKey string
 }
 
-// Broker was the v0.2 permission broker. Approvals are now decided by Gate and
-// parked on durable checkpoints, so it holds nothing.
-//
-// Deprecated: kept so that callers of loop.NewEngine compile unchanged.
-type Broker struct{}
-
-// NewBroker returns an empty Broker.
-//
-// Deprecated: see Broker.
-func NewBroker() *Broker { return &Broker{} }
-
 var hardBlockedBashSubstrings = []string{
 	"rm -rf /",
 	"rm -rf ~",

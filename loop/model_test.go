@@ -10,13 +10,11 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop/botcompat"
 	"github.com/curu-labs/agent-core/profiles/coding"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/scenario"
 	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 )
 
 // modelLog records the model of every request a provider gets.
@@ -166,7 +164,7 @@ func TestStreamModelRetryPolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var log modelLog
 			prov := steps(&log, fail(tc.err), fail(tc.err), fail(tc.err), fail(tc.err), fail(tc.err))
-			e := NewEngine(nil, nil, nil, prov, Config{})
+			e := mustNewEngine(t, session.NewMemoryStore(), nil, prov, Config{})
 			e.modelRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
 			_, err := e.streamModel(context.Background(), scenario.PurposeMain, turnModel{provider: prov, model: "m"}, llm.StreamRequest{}, llm.StreamCallbacks{}, nil)
 			var me *modelError
@@ -179,7 +177,7 @@ func TestStreamModelRetryPolicy(t *testing.T) {
 	t.Run("cancelled while waiting", func(t *testing.T) {
 		var log modelLog
 		prov := steps(&log, fail(unavailable))
-		e := NewEngine(nil, nil, nil, prov, Config{})
+		e := mustNewEngine(t, session.NewMemoryStore(), nil, prov, Config{})
 		e.modelRetryDelays = []time.Duration{time.Hour}
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() { time.Sleep(20 * time.Millisecond); cancel() }()
@@ -436,33 +434,58 @@ func TestSubagentRouterPicksTheSubagentModel(t *testing.T) {
 		t.Fatalf("subagent_started = %v", sp)
 	}
 
-	// Without a router of its own a profile gets TierRouter: the catalogue model of
-	// the difficulty, haiku when none is given, and the parent's model when the
-	// parent runs on a user's own provider.
+	// Without a router or catalogue of its own, a profile's subagent inherits the
+	// parent turn's model; when Config.Catalog is configured, TierRouter resolves
+	// difficulty tiers from the catalogue while custom user providers still inherit.
 	plain := coding.Profile(coding.Options{HasPrimary: true})
-	specs, _ := h.eng.turnToolSpecs(context.Background(), plain, h.meta())
+	specs := h.eng.turnToolSpecs(context.Background(), plain, h.meta())
 	if !strings.Contains(string(specOf(t, llm.StreamRequest{Tools: specs}, "Agent").InputSchema), `"difficulty"`) {
 		t.Fatal("difficulty not offered with the default router")
 	}
-	for difficulty, want := range map[string]string{"": "claude-haiku-5.5", "bogus": "claude-haiku-5.5", "heavy": "claude-opus-5.5"} {
-		r, err := h.eng.routeSubagent(context.Background(), plain, h.meta(), "t_other", "Explore", difficulty)
+	if r, err := h.eng.routeSubagent(context.Background(), plain, h.meta(), "t_inherit", "Explore", "heavy"); err != nil || r.model.model != "test-model" {
+		t.Fatalf("route without catalog = %+v, %v; want inherited parent model", r, err)
+	}
+
+	catalog := llm.NewModelCatalog(
+		llm.Model{ID: "pool-light", Tier: "light", ContextWindow: 128_000, MaxOutputTokens: 8192},
+		llm.Model{ID: "pool-heavy", Tier: "heavy", ContextWindow: 200_000, MaxOutputTokens: 16384},
+	)
+	catHarness := newGateHarness(t, protocol.PermissionModeDefault, sandboxedPrimary(), recordMain, Config{
+		Profiles: staticProfiles(plain),
+		Catalog:  catalog,
+	})
+	for difficulty, want := range map[string]string{"": "pool-light", "bogus": "pool-light", "heavy": "pool-heavy"} {
+		r, err := catHarness.eng.routeSubagent(context.Background(), plain, catHarness.meta(), "t_other", "Explore", difficulty)
 		if err != nil || r.model.model != want {
-			t.Fatalf("default route for %q = %+v, %v; want %s", difficulty, r, err, want)
+			t.Fatalf("catalog route for %q = %+v, %v; want %s", difficulty, r, err, want)
 		}
 	}
+	if cap := catHarness.eng.autoCompactCap("pool-heavy"); cap != 150_000 {
+		t.Fatalf("autoCompactCap(pool-heavy) = %d, want 150000 (75%% of 200000)", cap)
+	}
+	if cap := catHarness.eng.autoCompactCap("unknown-model"); cap != DefaultAutoCompactTokenCap {
+		t.Fatalf("autoCompactCap(unknown-model) = %d, want %d", cap, DefaultAutoCompactTokenCap)
+	}
+
 	byok := coding.Profile(coding.Options{HasPrimary: true})
 	byok.Models = &fixedModels{main: turnModel{provider: llm.NewScriptedProvider(), model: "deepseek-v4.1-flash"}}
-	if r, _ := h.eng.routeSubagent(context.Background(), byok, h.meta(), "t_byok", "Explore", "light"); r.model.model != "deepseek-v4.1-flash" {
+	if r, _ := catHarness.eng.routeSubagent(context.Background(), byok, catHarness.meta(), "t_byok", "Explore", "light"); r.model.model != "deepseek-v4.1-flash" {
 		t.Fatalf("subagent of a parent on the user's provider = %+v, want the parent's model", r)
 	}
 }
 
-// A session that names no model runs on the default catalogue model.
-func TestDefaultModel(t *testing.T) {
-	e := NewEngine(nil, nil, nil, llm.NewScriptedProvider(), Config{})
+// A session that names no model falls back to Config.DefaultModel, and returns
+// llm.ErrModelRequired when neither session nor engine configures one.
+func TestDefaultModelFallbackAndRequirement(t *testing.T) {
+	e := mustNewEngine(t, session.NewMemoryStore(), nil, llm.NewScriptedProvider(), Config{DefaultModel: "configured-default"})
 	m, err := e.mainModel(context.Background(), testProfile(nil), session.SessionMeta{SessionID: "s"}, "t")
-	if err != nil || m.model != llm.DefaultModel || llm.DefaultModel != "claude-haiku-5.5" {
-		t.Fatalf("main model = %+v, %v", m, err)
+	if err != nil || m.model != "configured-default" {
+		t.Fatalf("main model with DefaultModel = %+v, %v; want configured-default", m, err)
+	}
+
+	eNoDefault := mustNewEngine(t, session.NewMemoryStore(), nil, llm.NewScriptedProvider(), Config{})
+	if _, err := eNoDefault.mainModel(context.Background(), testProfile(nil), session.SessionMeta{SessionID: "s"}, "t"); !errors.Is(err, llm.ErrModelRequired) {
+		t.Fatalf("main model without DefaultModel err = %v, want ErrModelRequired", err)
 	}
 }
 
@@ -491,26 +514,4 @@ func specOf(t *testing.T, req llm.StreamRequest, name string) llm.ToolSpec {
 	}
 	t.Fatalf("%s not offered", name)
 	return llm.ToolSpec{}
-}
-
-type userProviders struct {
-	prov  llm.Provider
-	model string
-}
-
-func (u userProviders) ResolveUserProvider(context.Context, tenant.Principal) (llm.Provider, string) {
-	return u.prov, u.model
-}
-
-// The compat layer keeps v0.2's BYOK rule: the session's model wins, the user's
-// default fills in, and the user's provider replaces the default one.
-func TestCompatUserModels(t *testing.T) {
-	byok := llm.NewScriptedProvider()
-	m := botcompat.UserModels(userProviders{prov: byok, model: "user-default"})
-	if p, model, _ := m.Main(context.Background(), scenario.SessionRef{Model: "session-model"}); p != byok || model != "session-model" {
-		t.Fatalf("Main = %v %q", p, model)
-	}
-	if _, model, _ := m.Compact(context.Background(), scenario.SessionRef{}); model != "user-default" {
-		t.Fatalf("Compact model = %q", model)
-	}
 }

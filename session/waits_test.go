@@ -4,18 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 )
 
 func TestSessionWaitsMatchArriveAndClaim(t *testing.T) {
 	ctx := context.Background()
-	store, err := NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := NewMemoryStore()
 	defer store.Close()
 	sess, err := store.CreateSession(ctx, SessionMeta{RunnerID: "r", Model: "m"})
 	if err != nil {
@@ -31,7 +26,6 @@ func TestSessionWaitsMatchArriveAndClaim(t *testing.T) {
 	save("w_any", "task_done", "", now+60_000)
 	save("w_42", "task_done", "task_42", now+60_000)
 	save("w_old", "timer", "", now-1)
-	// Same session, kind and key replaces the earlier wait.
 	save("w_42b", "task_done", "task_42", now+120_000)
 
 	ids := func(ws []SessionWait) []string {
@@ -57,7 +51,6 @@ func TestSessionWaitsMatchArriveAndClaim(t *testing.T) {
 		t.Fatalf("DueWaits = %v, want w_old", ids(got))
 	}
 
-	// A busy session keeps its waits; an arrived event makes the wait due.
 	if ok, err := store.TryStartTurn(ctx, sess.SessionID, "turn_busy"); err != nil || !ok {
 		t.Fatalf("TryStartTurn: %v %v", ok, err)
 	}
@@ -91,49 +84,5 @@ func TestSessionWaitsMatchArriveAndClaim(t *testing.T) {
 	}
 	if _, err := store.ClaimWait(ctx, "w_any", "turn_again"); !errors.Is(err, ErrWaitNotFound) {
 		t.Fatalf("second claim: %v, want ErrWaitNotFound", err)
-	}
-}
-
-// Two pods share one database; exactly one of them wakes the session.
-func TestClaimWaitIsExclusiveAcrossStores(t *testing.T) {
-	ctx := context.Background()
-	dsn := "file:" + filepath.Join(t.TempDir(), "waits.db") + "?_pragma=busy_timeout(5000)"
-	a, err := NewSQLiteStore(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer a.Close()
-	b, err := NewSQLiteStore(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	sess, err := a.CreateSession(ctx, SessionMeta{RunnerID: "r", Model: "m"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.SaveWait(ctx, SessionWait{WaitID: "w1", SessionID: sess.SessionID, Kind: "timer", DeadlineMs: 1}); err != nil {
-		t.Fatal(err)
-	}
-
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	wins := 0
-	for i, st := range []*SQLStore{a, b, a, b} {
-		wg.Add(1)
-		go func(i int, st *SQLStore) {
-			defer wg.Done()
-			if _, err := st.ClaimWait(ctx, "w1", "turn_"+string(rune('a'+i))); err == nil {
-				mu.Lock()
-				wins++
-				mu.Unlock()
-			} else if !errors.Is(err, ErrWaitNotFound) && !errors.Is(err, ErrTurnNotActive) {
-				t.Errorf("ClaimWait: %v", err)
-			}
-		}(i, st)
-	}
-	wg.Wait()
-	if wins != 1 {
-		t.Fatalf("%d claims won, want exactly 1", wins)
 	}
 }

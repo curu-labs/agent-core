@@ -1,11 +1,15 @@
-package llm
+package coding
 
-import "encoding/json"
+import (
+	"encoding/json"
 
-// CLIParityToolSpecs returns the full 1:1 CLI-parity tool definitions transplanted from
-// `packages/agent-core/src/tools/parity/definitions.ts`, optionally filtered by `disallowed`.
-func CLIParityToolSpecs(disallowed map[string]bool) []ToolSpec {
-	all := []ToolSpec{
+	"github.com/curu-labs/agent-core/llm"
+)
+
+// ToolSpecs returns the coding scenario tool definitions, optionally filtered
+// by disallowed model-facing names.
+func ToolSpecs(disallowed map[string]bool) []llm.ToolSpec {
+	all := []llm.ToolSpec{
 		{
 			Name: "Read",
 			Description: `Reads a file from the workspace filesystem.
@@ -125,15 +129,11 @@ Always provide both imperative content ("Run tests") and present-continuous acti
 	if len(disallowed) == 0 {
 		return all
 	}
-	out := make([]ToolSpec, 0, len(all))
+	out := make([]llm.ToolSpec, 0, len(all))
 	for _, spec := range all {
 		if !disallowed[spec.Name] {
 			out = append(out, spec)
 		}
 	}
 	return out
-}
-
-func BuiltinToolSpecs() []ToolSpec {
-	return CLIParityToolSpecs(nil)
 }

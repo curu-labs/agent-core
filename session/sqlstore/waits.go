@@ -1,4 +1,4 @@
-package session
+package sqlstore
 
 import (
 	"context"
@@ -6,33 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/curu-labs/agent-core/session"
 )
-
-// ErrWaitNotFound is returned when a wait was already claimed or replaced.
-var ErrWaitNotFound = errors.New("session wait not found")
-
-// SessionWait is a wait.for registration: the session sleeps until an event of
-// Kind (and Key, when set) is delivered or DeadlineMs passes.
-type SessionWait struct {
-	WaitID    string
-	SessionID string
-	OrgID     string
-	UserID    string
-	// TurnID is the turn that registered the wait.
-	TurnID string
-	Kind   string
-	Key    string
-	Note   string
-	// OriginPrompt is the prompt of the turn that registered the wait, carried
-	// into the turn that wakes up.
-	OriginPrompt string
-	DeadlineMs   int64
-	CreatedAtMs  int64
-	// Arrived is set when a matching event was delivered while the session was
-	// busy; Payload holds the event until the wait is claimed.
-	Arrived bool
-	Payload json.RawMessage
-}
 
 func waitsSchema() []string {
 	return []string{
@@ -59,8 +35,8 @@ func waitsSchema() []string {
 
 const waitColumns = `wait_id, session_id, org_id, user_id, turn_id, event_kind, wait_key, note, origin_prompt, deadline_ms, arrived, payload_json, created_at_ms`
 
-func scanWait(row interface{ Scan(...any) error }) (SessionWait, error) {
-	var w SessionWait
+func scanWait(row interface{ Scan(...any) error }) (session.SessionWait, error) {
+	var w session.SessionWait
 	var arrived int
 	var payload string
 	err := row.Scan(&w.WaitID, &w.SessionID, &w.OrgID, &w.UserID, &w.TurnID, &w.Kind, &w.Key, &w.Note, &w.OriginPrompt, &w.DeadlineMs, &arrived, &payload, &w.CreatedAtMs)
@@ -71,13 +47,13 @@ func scanWait(row interface{ Scan(...any) error }) (SessionWait, error) {
 	return w, err
 }
 
-func (s *SQLStore) queryWaits(ctx context.Context, query string, args ...any) ([]SessionWait, error) {
+func (s *Store) queryWaits(ctx context.Context, query string, args ...any) ([]session.SessionWait, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(query), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []SessionWait
+	var out []session.SessionWait
 	for rows.Next() {
 		w, err := scanWait(rows)
 		if err != nil {
@@ -88,8 +64,7 @@ func (s *SQLStore) queryWaits(ctx context.Context, query string, args ...any) ([
 	return out, rows.Err()
 }
 
-// SaveWait registers a wait, replacing any wait of the same session, kind and key.
-func (s *SQLStore) SaveWait(ctx context.Context, w SessionWait) error {
+func (s *Store) SaveWait(ctx context.Context, w session.SessionWait) error {
 	if w.WaitID == "" || w.SessionID == "" || w.Kind == "" {
 		return errors.New("session wait needs an id, a session and a kind")
 	}
@@ -111,15 +86,11 @@ func (s *SQLStore) SaveWait(ctx context.Context, w SessionWait) error {
 	return tx.Commit()
 }
 
-// SessionWaits lists a session's pending waits, oldest first.
-func (s *SQLStore) SessionWaits(ctx context.Context, sessionID string) ([]SessionWait, error) {
+func (s *Store) SessionWaits(ctx context.Context, sessionID string) ([]session.SessionWait, error) {
 	return s.queryWaits(ctx, `SELECT `+waitColumns+` FROM session_waits WHERE session_id = ? ORDER BY created_at_ms ASC`, sessionID)
 }
 
-// MatchWaits lists the pending waits an event of kind and key wakes: those
-// registered with that key and those registered without one. A non-empty
-// sessionID restricts the match to that session.
-func (s *SQLStore) MatchWaits(ctx context.Context, kind, key, sessionID string) ([]SessionWait, error) {
+func (s *Store) MatchWaits(ctx context.Context, kind, key, sessionID string) ([]session.SessionWait, error) {
 	q := `SELECT ` + waitColumns + ` FROM session_waits WHERE event_kind = ? AND (wait_key = '' OR wait_key = ?) AND arrived = 0`
 	args := []any{kind, key}
 	if sessionID != "" {
@@ -129,19 +100,14 @@ func (s *SQLStore) MatchWaits(ctx context.Context, kind, key, sessionID string) 
 	return s.queryWaits(ctx, q+` ORDER BY created_at_ms ASC`, args...)
 }
 
-// DueWaits lists up to limit waits whose deadline has passed or whose event has
-// arrived, most overdue first.
-func (s *SQLStore) DueWaits(ctx context.Context, nowMs int64, limit int) ([]SessionWait, error) {
+func (s *Store) DueWaits(ctx context.Context, nowMs int64, limit int) ([]session.SessionWait, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	return s.queryWaits(ctx, `SELECT `+waitColumns+` FROM session_waits WHERE deadline_ms <= ? ORDER BY deadline_ms ASC LIMIT ?`, nowMs, limit)
 }
 
-// MarkWaitArrived records an event for a wait whose session is busy and makes
-// the wait due now, so that the next DueWaits picks it up. It reports false if
-// the wait is gone or already has an event.
-func (s *SQLStore) MarkWaitArrived(ctx context.Context, waitID string, payload json.RawMessage, nowMs int64) (bool, error) {
+func (s *Store) MarkWaitArrived(ctx context.Context, waitID string, payload json.RawMessage, nowMs int64) (bool, error) {
 	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE session_waits SET arrived = 1, payload_json = ?, deadline_ms = ? WHERE wait_id = ? AND arrived = 0`), string(payload), nowMs, waitID)
 	if err != nil {
 		return false, err
@@ -150,48 +116,43 @@ func (s *SQLStore) MarkWaitArrived(ctx context.Context, waitID string, payload j
 	return n == 1, err
 }
 
-// ClaimWait consumes a wait and starts turnID on its session in one
-// transaction, under the same session row lock as checkpoints, so exactly one
-// pod wakes a session. It returns ErrTurnNotActive, leaving the wait in place,
-// while the session is busy, and ErrWaitNotFound once the wait is gone.
-func (s *SQLStore) ClaimWait(ctx context.Context, waitID, turnID string) (SessionWait, error) {
+func (s *Store) ClaimWait(ctx context.Context, waitID, turnID string) (session.SessionWait, error) {
 	w, err := scanWait(s.db.QueryRowContext(ctx, s.rebind(`SELECT `+waitColumns+` FROM session_waits WHERE wait_id = ?`), waitID))
 	if errors.Is(err, sql.ErrNoRows) {
-		return SessionWait{}, ErrWaitNotFound
+		return session.SessionWait{}, session.ErrWaitNotFound
 	}
 	if err != nil {
-		return SessionWait{}, err
+		return session.SessionWait{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return SessionWait{}, err
+		return session.SessionWait{}, err
 	}
 	defer tx.Rollback()
 	_, status, err := s.lockTurn(ctx, tx, w.SessionID)
 	if err != nil {
-		return SessionWait{}, err
+		return session.SessionWait{}, err
 	}
-	if turnBusy(status) || status == TurnRewinding {
-		return SessionWait{}, ErrTurnNotActive
+	if session.TurnBusy(status) || status == session.TurnRewinding {
+		return session.SessionWait{}, session.ErrTurnNotActive
 	}
-	// Re-read under the lock: an event may have arrived since the first read.
 	w, err = scanWait(tx.QueryRowContext(ctx, s.rebind(`SELECT `+waitColumns+` FROM session_waits WHERE wait_id = ?`), waitID))
 	if errors.Is(err, sql.ErrNoRows) {
-		return SessionWait{}, ErrWaitNotFound
+		return session.SessionWait{}, session.ErrWaitNotFound
 	}
 	if err != nil {
-		return SessionWait{}, err
+		return session.SessionWait{}, err
 	}
 	res, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM session_waits WHERE wait_id = ?`), waitID)
 	if err != nil {
-		return SessionWait{}, err
+		return session.SessionWait{}, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return SessionWait{}, ErrWaitNotFound
+		return session.SessionWait{}, session.ErrWaitNotFound
 	}
-	leaseUntil := time.Now().UnixMilli() + DefaultTurnLeaseMs
+	leaseUntil := time.Now().UnixMilli() + session.DefaultTurnLeaseMs
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET active_turn_id = ?, turn_status = 'running', turn_lease_until_ms = ?, turn_owner = ? WHERE session_id = ?`), turnID, leaseUntil, s.instanceID, w.SessionID); err != nil {
-		return SessionWait{}, err
+		return session.SessionWait{}, err
 	}
 	return w, tx.Commit()
 }

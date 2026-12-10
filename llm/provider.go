@@ -99,32 +99,33 @@ type ConfiguredProvider interface {
 // ── Anthropic Messages SSE Streaming Provider ────────────────────────────────
 
 type AnthropicProvider struct {
-	BaseURL       string
-	APIKey        string
-	UseBearerAuth bool
-	Client        *http.Client
+	BaseURL                string
+	APIKey                 string
+	UseBearerAuth          bool
+	DefaultModel           string
+	DefaultMaxOutputTokens int
+	Catalog                *ModelCatalog
+	Client                 *http.Client
 }
 
-func resolveGatewayModel(_ string, model string) string {
-	if strings.TrimSpace(model) == "" {
-		return DefaultModel
+func resolveModelAndBudget(req StreamRequest, defaultModel string, defaultBudget int, catalog *ModelCatalog) (string, int, error) {
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(defaultModel)
 	}
-	return model
-}
-
-// defaultMaxOutputTokens is the output budget for models outside the catalogue.
-const defaultMaxOutputTokens = 8192
-
-// maxOutputTokens is the request's budget, else the catalogue default for the
-// model, else defaultMaxOutputTokens.
-func maxOutputTokens(req StreamRequest) int {
+	if model == "" {
+		return "", 0, ErrModelRequired
+	}
 	if req.MaxTokens > 0 {
-		return req.MaxTokens
+		return model, req.MaxTokens, nil
 	}
-	if m, ok := LookupModel(resolveGatewayModel("", req.Model)); ok && m.MaxOutputTokens > 0 {
-		return m.MaxOutputTokens
+	if m, ok := catalog.Lookup(model); ok && m.MaxOutputTokens > 0 {
+		return model, m.MaxOutputTokens, nil
 	}
-	return defaultMaxOutputTokens
+	if defaultBudget > 0 {
+		return model, defaultBudget, nil
+	}
+	return model, DefaultMaxOutputTokens, nil
 }
 
 func NewAnthropicProvider(baseURL, apiKey string) *AnthropicProvider {
@@ -211,7 +212,10 @@ func SanitizeEntriesForModel(entries []session.Entry) []session.Entry {
 }
 
 func (p *AnthropicProvider) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCallbacks) (StreamResult, error) {
-	maxTok := maxOutputTokens(req)
+	model, maxTok, err := resolveModelAndBudget(req, p.DefaultModel, p.DefaultMaxOutputTokens, p.Catalog)
+	if err != nil {
+		return StreamResult{}, err
+	}
 
 	sanitized := SanitizeEntriesForModel(req.Messages)
 	var wireMsgs []map[string]any
@@ -289,7 +293,7 @@ func (p *AnthropicProvider) StreamTurn(ctx context.Context, req StreamRequest, c
 	}
 
 	bodyMap := map[string]any{
-		"model":      resolveGatewayModel(p.BaseURL, req.Model),
+		"model":      model,
 		"max_tokens": maxTok,
 		"stream":     true,
 		"messages":   wireMsgs,
@@ -456,9 +460,12 @@ func (p *AnthropicProvider) StreamTurn(ctx context.Context, req StreamRequest, c
 // ── OpenAI-Compatible Chat Completions SSE Provider ──────────────────────────
 
 type OpenAICompatibleProvider struct {
-	BaseURL string
-	APIKey  string
-	Client  *http.Client
+	BaseURL                string
+	APIKey                 string
+	DefaultModel           string
+	DefaultMaxOutputTokens int
+	Catalog                *ModelCatalog
+	Client                 *http.Client
 }
 
 // NewOpenAICompatibleProvider builds a Chat Completions provider. An empty base
@@ -504,6 +511,10 @@ func (u *openAIUsage) usage() Usage {
 }
 
 func (p *OpenAICompatibleProvider) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCallbacks) (StreamResult, error) {
+	model, maxTok, err := resolveModelAndBudget(req, p.DefaultModel, p.DefaultMaxOutputTokens, p.Catalog)
+	if err != nil {
+		return StreamResult{}, err
+	}
 	var msgs []map[string]any
 	if req.SystemPrompt != "" {
 		msgs = append(msgs, map[string]any{"role": "system", "content": req.SystemPrompt})
@@ -571,8 +582,8 @@ func (p *OpenAICompatibleProvider) StreamTurn(ctx context.Context, req StreamReq
 	}
 
 	bodyMap := map[string]any{
-		"model":          resolveGatewayModel(p.BaseURL, req.Model),
-		"max_tokens":     maxOutputTokens(req),
+		"model":          model,
+		"max_tokens":     maxTok,
 		"stream":         true,
 		"stream_options": map[string]any{"include_usage": true},
 		"messages":       msgs,

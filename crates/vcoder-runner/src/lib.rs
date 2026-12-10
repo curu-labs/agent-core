@@ -7,7 +7,7 @@
 pub mod ws;
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -55,22 +55,141 @@ impl RunnerConfig {
     }
 }
 
+/// Default maximum number of completed `idempotency_key` results retained in memory.
+pub const DEFAULT_IDEMPOTENCY_MAX_COMPLETED: usize = 1024;
+
+/// Default time-to-live for completed `idempotency_key` results before eviction.
+pub const DEFAULT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(3600);
+
+#[derive(Default)]
+struct InFlightCall {
+    outcome: Mutex<Option<Option<ToolExecuteResult>>>,
+    cvar: Condvar,
+}
+
+impl InFlightCall {
+    fn resolve(&self, result: Option<ToolExecuteResult>) {
+        let mut slot = self.outcome.lock().unwrap();
+        *slot = Some(result);
+        self.cvar.notify_all();
+    }
+
+    fn wait(&self) -> Option<ToolExecuteResult> {
+        let mut slot = self.outcome.lock().unwrap();
+        loop {
+            if let Some(ref res) = *slot {
+                return res.clone();
+            }
+            slot = self.cvar.wait(slot).unwrap();
+        }
+    }
+}
+
 #[derive(Clone)]
 enum IdempotencyEntry {
-    InFlight,
-    Completed(ToolExecuteResult),
+    InFlight(Arc<InFlightCall>),
+    Completed {
+        result: ToolExecuteResult,
+        completed_at: Instant,
+        seq: u64,
+    },
+}
+
+#[derive(Default)]
+struct IdempotencyState {
+    entries: HashMap<String, IdempotencyEntry>,
+    order: VecDeque<(String, u64)>,
+    completed_count: usize,
+    next_seq: u64,
+}
+
+impl IdempotencyState {
+    fn prune_expired(&mut self, now: Instant, ttl: Duration) {
+        while let Some((front_key, front_seq)) = self.order.front() {
+            match self.entries.get(front_key) {
+                Some(IdempotencyEntry::Completed {
+                    completed_at, seq, ..
+                }) if *seq == *front_seq => {
+                    if now.saturating_duration_since(*completed_at) >= ttl {
+                        let key = front_key.clone();
+                        self.order.pop_front();
+                        self.entries.remove(&key);
+                        self.completed_count = self.completed_count.saturating_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    self.order.pop_front();
+                }
+            }
+        }
+    }
+
+    fn evict_to_fit(&mut self, target_completed: usize) {
+        while self.completed_count > target_completed {
+            let Some((front_key, front_seq)) = self.order.pop_front() else {
+                break;
+            };
+            let should_remove = matches!(
+                self.entries.get(&front_key),
+                Some(IdempotencyEntry::Completed { seq, .. }) if *seq == front_seq
+            );
+            if should_remove {
+                self.entries.remove(&front_key);
+                self.completed_count = self.completed_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn compact_order_if_needed(&mut self, max_completed: usize) {
+        let cap = max_completed.saturating_mul(2).max(64);
+        if self.order.len() <= cap {
+            return;
+        }
+        let entries = &self.entries;
+        self.order.retain(|(k, seq)| {
+            matches!(
+                entries.get(k),
+                Some(IdempotencyEntry::Completed { seq: cur, .. }) if cur == seq
+            )
+        });
+    }
 }
 
 /// Ensures retried `tool.execute` calls with the same `idempotency_key` never re-run
-/// side-effecting operations (`fs.write`, `fs.edit`, `bash.exec`).
-#[derive(Default, Clone)]
+/// side-effecting operations (`fs.write`, `fs.edit`, `bash.exec`), while bounding memory
+/// growth via completed-entry capacity and TTL eviction.
+#[derive(Clone)]
 pub struct IdempotencyStore {
-    inner: Arc<(Mutex<HashMap<String, IdempotencyEntry>>, Condvar)>,
+    state: Arc<Mutex<IdempotencyState>>,
+    max_completed: usize,
+    ttl: Duration,
+}
+
+impl Default for IdempotencyStore {
+    fn default() -> Self {
+        Self::with_limits(DEFAULT_IDEMPOTENCY_MAX_COMPLETED, DEFAULT_IDEMPOTENCY_TTL)
+    }
 }
 
 impl IdempotencyStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_limits(max_completed: usize, ttl: Duration) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(IdempotencyState::default())),
+            max_completed,
+            ttl,
+        }
+    }
+
+    pub fn completed_len(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        state.prune_expired(Instant::now(), self.ttl);
+        state.completed_count
     }
 
     /// Returns `Some(cached_result)` if already completed (or waits if currently in-flight),
@@ -79,23 +198,46 @@ impl IdempotencyStore {
         if key.is_empty() {
             return None;
         }
-        let (lock, cvar) = &*self.inner;
-        let mut map = lock.lock().unwrap();
         loop {
-            match map.get(key) {
-                Some(IdempotencyEntry::Completed(prev)) => {
-                    let mut hit = prev.clone();
-                    hit.execution_id = execution_id.to_string();
-                    hit.cached = true;
-                    return Some(hit);
+            let flight = {
+                let now = Instant::now();
+                let mut state = self.state.lock().unwrap();
+                state.prune_expired(now, self.ttl);
+                match state.entries.get(key) {
+                    Some(IdempotencyEntry::Completed {
+                        result,
+                        completed_at,
+                        ..
+                    }) if now.saturating_duration_since(*completed_at) < self.ttl => {
+                        let mut hit = result.clone();
+                        hit.execution_id = execution_id.to_string();
+                        hit.cached = true;
+                        return Some(hit);
+                    }
+                    Some(IdempotencyEntry::Completed { .. }) => {
+                        state.entries.remove(key);
+                        state.completed_count = state.completed_count.saturating_sub(1);
+                        state.entries.insert(
+                            key.to_string(),
+                            IdempotencyEntry::InFlight(Arc::new(InFlightCall::default())),
+                        );
+                        return None;
+                    }
+                    Some(IdempotencyEntry::InFlight(flight)) => flight.clone(),
+                    None => {
+                        state.entries.insert(
+                            key.to_string(),
+                            IdempotencyEntry::InFlight(Arc::new(InFlightCall::default())),
+                        );
+                        return None;
+                    }
                 }
-                Some(IdempotencyEntry::InFlight) => {
-                    map = cvar.wait(map).unwrap();
-                }
-                None => {
-                    map.insert(key.to_string(), IdempotencyEntry::InFlight);
-                    return None;
-                }
+            };
+
+            if let Some(mut hit) = flight.wait() {
+                hit.execution_id = execution_id.to_string();
+                hit.cached = true;
+                return Some(hit);
             }
         }
     }
@@ -104,21 +246,63 @@ impl IdempotencyStore {
         if key.is_empty() {
             return;
         }
-        let (lock, cvar) = &*self.inner;
-        let mut map = lock.lock().unwrap();
-        map.insert(key.to_string(), IdempotencyEntry::Completed(result));
-        cvar.notify_all();
+        let flight = {
+            let now = Instant::now();
+            let mut state = self.state.lock().unwrap();
+            state.prune_expired(now, self.ttl);
+
+            let prev = state.entries.remove(key);
+            let flight = match prev {
+                Some(IdempotencyEntry::InFlight(f)) => Some(f),
+                Some(IdempotencyEntry::Completed { .. }) => {
+                    state.completed_count = state.completed_count.saturating_sub(1);
+                    None
+                }
+                None => None,
+            };
+
+            if self.max_completed > 0 && !self.ttl.is_zero() {
+                state.evict_to_fit(self.max_completed - 1);
+                state.next_seq += 1;
+                let seq = state.next_seq;
+                state.entries.insert(
+                    key.to_string(),
+                    IdempotencyEntry::Completed {
+                        result: result.clone(),
+                        completed_at: now,
+                        seq,
+                    },
+                );
+                state.order.push_back((key.to_string(), seq));
+                state.completed_count += 1;
+                state.compact_order_if_needed(self.max_completed);
+            }
+
+            flight
+        };
+
+        if let Some(flight) = flight {
+            flight.resolve(Some(result));
+        }
     }
 
     pub fn abort_inflight(&self, key: &str) {
         if key.is_empty() {
             return;
         }
-        let (lock, cvar) = &*self.inner;
-        let mut map = lock.lock().unwrap();
-        if matches!(map.get(key), Some(IdempotencyEntry::InFlight)) {
-            map.remove(key);
-            cvar.notify_all();
+        let flight = {
+            let mut state = self.state.lock().unwrap();
+            if matches!(state.entries.get(key), Some(IdempotencyEntry::InFlight(_))) {
+                match state.entries.remove(key) {
+                    Some(IdempotencyEntry::InFlight(f)) => Some(f),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(flight) = flight {
+            flight.resolve(None);
         }
     }
 }
@@ -1300,6 +1484,84 @@ mod tests {
             |_| {},
         );
         assert_eq!(escape.status, ToolStatus::Error);
+    }
+
+    fn sample_ok_result(exec_id: &str, output: &str) -> ToolExecuteResult {
+        ToolExecuteResult {
+            execution_id: exec_id.into(),
+            status: ToolStatus::Ok,
+            output: output.into(),
+            unified_diff: None,
+            exit_code: Some(0),
+            cached: false,
+        }
+    }
+
+    #[test]
+    fn idempotency_evicts_oldest_completed_without_touching_inflight() {
+        let store = IdempotencyStore::with_limits(2, Duration::from_secs(60));
+
+        // Mark "inflight_k" as active before inserting completed items beyond capacity.
+        assert!(store.acquire_or_wait("inflight_k", "exec_inf_1").is_none());
+
+        assert!(store.acquire_or_wait("k1", "e1").is_none());
+        store.complete("k1", sample_ok_result("e1", "out1"));
+        assert!(store.acquire_or_wait("k2", "e2").is_none());
+        store.complete("k2", sample_ok_result("e2", "out2"));
+        assert_eq!(store.completed_len(), 2);
+
+        // Completing "k3" evicts "k1" (oldest completed), keeping "k2" and "inflight_k".
+        assert!(store.acquire_or_wait("k3", "e3").is_none());
+        store.complete("k3", sample_ok_result("e3", "out3"));
+        assert_eq!(store.completed_len(), 2);
+
+        let k2_hit = store.acquire_or_wait("k2", "e2_retry").expect("k2 should remain cached");
+        assert!(k2_hit.cached);
+        assert_eq!(k2_hit.execution_id, "e2_retry");
+        assert_eq!(k2_hit.output, "out2");
+
+        let k3_hit = store.acquire_or_wait("k3", "e3_retry").expect("k3 should remain cached");
+        assert!(k3_hit.cached);
+        assert_eq!(k3_hit.output, "out3");
+
+        // Waiter on "inflight_k" must still coalesce with the active execution!
+        let waiter_store = store.clone();
+        let waiter = thread::spawn(move || waiter_store.acquire_or_wait("inflight_k", "exec_inf_2"));
+        thread::sleep(Duration::from_millis(15));
+        store.complete("inflight_k", sample_ok_result("exec_inf_1", "inflight_done"));
+
+        let coalesced = waiter.join().unwrap().expect("waiter must receive coalesced result");
+        assert!(coalesced.cached);
+        assert_eq!(coalesced.execution_id, "exec_inf_2");
+        assert_eq!(coalesced.output, "inflight_done");
+        assert_eq!(store.completed_len(), 2);
+
+        // "k1" was evicted earlier, so re-acquiring returns None (miss).
+        assert!(store.acquire_or_wait("k1", "e1_reexec").is_none());
+        store.abort_inflight("k1");
+    }
+
+    #[test]
+    fn idempotency_expires_completed_entries_after_ttl() {
+        let store = IdempotencyStore::with_limits(16, Duration::from_millis(40));
+
+        assert!(store.acquire_or_wait("ttl_key", "e1").is_none());
+        store.complete("ttl_key", sample_ok_result("e1", "first"));
+
+        let immediate = store.acquire_or_wait("ttl_key", "e2").expect("fresh entry must hit");
+        assert!(immediate.cached);
+        assert_eq!(immediate.output, "first");
+
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(store.completed_len(), 0);
+        assert!(
+            store.acquire_or_wait("ttl_key", "e3").is_none(),
+            "expired entry must re-execute"
+        );
+        store.complete("ttl_key", sample_ok_result("e3", "second"));
+
+        let refreshed = store.acquire_or_wait("ttl_key", "e4").expect("refreshed entry must hit");
+        assert_eq!(refreshed.output, "second");
     }
 
 }

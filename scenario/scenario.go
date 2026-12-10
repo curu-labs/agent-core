@@ -10,7 +10,6 @@ package scenario
 import (
 	"context"
 	"encoding/json"
-	"regexp"
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/protocol"
@@ -66,7 +65,12 @@ type Profile struct {
 	Name          string
 	SystemPrompt  func(PromptContext) string
 	CompactPrompt string
-	Tools         []Tool
+	// MCPInstructions are optional usage notes from connected MCP servers, passed
+	// into PromptContext.MCPInstructions when building the turn system prompt.
+	MCPInstructions string
+	Tools           []Tool
+	// Hooks optionally supplies per-session runner command hooks (PreToolUse, etc.).
+	Hooks HookSource
 	// Device is the user's own computer when it is connected and granted for this
 	// session; nil otherwise. Tools with TargetDevice run there.
 	Device *Device
@@ -82,10 +86,11 @@ type Profile struct {
 	// Lifecycle is optional.
 	Lifecycle Lifecycle
 	// Models picks the main and compaction model; nil uses the engine's default
-	// provider with the session's model, or llm.DefaultModel.
+	// provider with the session's model, or Engine Config.DefaultModel.
 	Models ModelResolver
 	// SubagentRouter picks each subagent's model when it starts; nil uses
-	// TierRouter.
+	// TierRouter{Catalog: Engine Config.Catalog}, inheriting the parent model
+	// when no catalogue is configured.
 	SubagentRouter SubagentRouter
 }
 
@@ -153,18 +158,13 @@ type Rules struct {
 }
 
 // Allows returns the first allow rule matching haystack.
-func (r Rules) Allows(haystack string) (string, bool) { return firstMatch(r.AllowRules, haystack) }
+func (r Rules) Allows(haystack string) (string, bool) {
+	return protocol.MatchAnyPattern(r.AllowRules, haystack)
+}
 
 // Requires returns the first require rule matching haystack.
-func (r Rules) Requires(haystack string) (string, bool) { return firstMatch(r.RequireRules, haystack) }
-
-func firstMatch(patterns []string, haystack string) (string, bool) {
-	for _, p := range patterns {
-		if re, err := regexp.Compile(p); err == nil && re.MatchString(haystack) {
-			return p, true
-		}
-	}
-	return "", false
+func (r Rules) Requires(haystack string) (string, bool) {
+	return protocol.MatchAnyPattern(r.RequireRules, haystack)
 }
 
 // ReminderContext is what a reminder can look at.

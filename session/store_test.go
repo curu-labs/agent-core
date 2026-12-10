@@ -10,10 +10,7 @@ import (
 )
 
 func TestSessionChainForkCompactionAndMultiTenantCheckpoints(t *testing.T) {
-	store, err := NewMemoryStore()
-	if err != nil {
-		t.Fatalf("NewMemoryStore: %v", err)
-	}
+	store := NewMemoryStore()
 	defer store.Close()
 
 	alice := tenant.Principal{OrgID: "acme", UserID: "alice"}

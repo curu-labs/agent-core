@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/session"
 )
 
@@ -77,3 +78,30 @@ func (NopLifecycle) BeforeTurn(context.Context, TurnInfo) error { return nil }
 func (NopLifecycle) OnUsage(context.Context, UsageInfo)         {}
 func (NopLifecycle) OnGate(context.Context, GateInfo)           {}
 func (NopLifecycle) OnTurnEnd(context.Context, TurnEnd)         {}
+
+// HookSource matches runner command hooks for a tool event (implemented by
+// *ecosystem.HookRegistry or custom control-plane hook stores).
+type HookSource interface {
+	MatchingRules(event protocol.HookEvent, toolName string) []protocol.HookRule
+}
+
+// TurnAudit summarizes one completed turn for telemetry/audit pipelines.
+type TurnAudit struct {
+	TimestampMs  int64  `json:"timestamp_ms"`
+	OrgID        string `json:"org_id"`
+	UserID       string `json:"user_id"`
+	SessionID    string `json:"session_id"`
+	TurnID       string `json:"turn_id"`
+	Model        string `json:"model"`
+	Status       string `json:"status"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+	ToolCalls    int    `json:"tool_calls"`
+	DurationMs   int64  `json:"duration_ms"`
+}
+
+// AuditRecorder receives TurnAudit records (implemented by *ecosystem.AuditSink
+// or custom telemetry sinks).
+type AuditRecorder interface {
+	Emit(evt TurnAudit)
+}

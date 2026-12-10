@@ -106,7 +106,10 @@ func (e *Engine) cachedModel(ctx context.Context, prof *scenario.Profile, meta s
 		}
 	}
 	if strings.TrimSpace(m.model) == "" {
-		m.model = llm.DefaultModel
+		m.model = strings.TrimSpace(e.cfg.DefaultModel)
+	}
+	if strings.TrimSpace(m.model) == "" {
+		return turnModel{}, llm.ErrModelRequired
 	}
 	if m.provider == nil {
 		return turnModel{}, errors.New("no model provider configured")
@@ -136,7 +139,7 @@ func (e *Engine) routeSubagent(ctx context.Context, prof *scenario.Profile, pare
 	r := subagentRoute{model: main}
 	router := prof.SubagentRouter
 	if router == nil {
-		router = scenario.TierRouter{}
+		router = scenario.NewTierRouter(e.cfg.Catalog)
 	}
 	if !scenario.ValidDifficulty(difficulty) {
 		difficulty = ""

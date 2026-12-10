@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/session"
 )
@@ -26,10 +25,7 @@ func (f funcProvider) StreamTurn(ctx context.Context, req llm.StreamRequest, cb 
 // VBOT-5: 连续压缩失败 3 次后停止重试并发出 compact_stopped 事件；任务本身继续正常完成。
 func TestAutoCompactCircuitBreaker_StopsAfterThreeConsecutiveFailures(t *testing.T) {
 	ctx := context.Background()
-	store, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := session.NewMemoryStore()
 	defer store.Close()
 
 	sess, err := store.CreateSession(ctx, session.SessionMeta{
@@ -67,7 +63,7 @@ func TestAutoCompactCircuitBreaker_StopsAfterThreeConsecutiveFailures(t *testing
 		}, nil
 	}}
 
-	eng := NewEngine(store, &fakeRunner{}, policy.NewBroker(), prov, Config{
+	eng := mustNewEngine(t, store, &fakeRunner{}, prov, Config{
 		MaxIterations:       15,
 		AutoCompactTokenCap: 1000,
 	})
@@ -114,10 +110,7 @@ func TestAutoCompactCircuitBreaker_StopsAfterThreeConsecutiveFailures(t *testing
 // VBOT-5: 成功压缩一次后连续失败计数归零（2 次失败 -> 1 次成功 -> 2 次失败不熔断，再失败第 3 次才熔断）。
 func TestAutoCompactCircuitBreaker_ResetsCounterOnSuccess(t *testing.T) {
 	ctx := context.Background()
-	store, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := session.NewMemoryStore()
 	defer store.Close()
 
 	sess, err := store.CreateSession(ctx, session.SessionMeta{
@@ -160,7 +153,7 @@ func TestAutoCompactCircuitBreaker_ResetsCounterOnSuccess(t *testing.T) {
 		}, nil
 	}}
 
-	eng := NewEngine(store, &fakeRunner{}, policy.NewBroker(), prov, Config{
+	eng := mustNewEngine(t, store, &fakeRunner{}, prov, Config{
 		MaxIterations:       20,
 		AutoCompactTokenCap: 1000,
 	})

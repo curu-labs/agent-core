@@ -8,19 +8,15 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 )
 
-func checkpointStore(t *testing.T, gate string) (*session.SQLStore, session.SessionMeta, context.Context) {
+func checkpointStore(t *testing.T, gate string) (*session.MemoryStore, session.SessionMeta, context.Context) {
 	t.Helper()
 	ctx := tenant.WithPrincipal(context.Background(), tenant.Principal{OrgID: "review-org", UserID: "review-user"})
-	st, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := session.NewMemoryStore()
 	t.Cleanup(func() { st.Close() })
 	meta, err := st.CreateSession(ctx, session.SessionMeta{OrgID: "review-org", UserID: "review-user", RunnerID: "fake-runner", Model: "fake-model", PermissionMode: protocol.PermissionModeDefault})
 	if err != nil {
@@ -39,7 +35,7 @@ func checkpointStore(t *testing.T, gate string) (*session.SQLStore, session.Sess
 func TestCancelledApprovalMustNotExecute(t *testing.T) {
 	st, meta, ctx := checkpointStore(t, "cancel-gate")
 	fr := &fakeRunner{}
-	eng := NewEngine(st, fr, policy.NewBroker(), llm.NewScriptedProvider(func(_ llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{Text: "done"}, nil }), Config{})
+	eng := mustNewEngine(t, st, fr, llm.NewScriptedProvider(func(_ llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{Text: "done"}, nil }), Config{})
 	if !eng.Cancel(ctx, meta.SessionID) {
 		t.Fatal("cancel rejected")
 	}
@@ -61,7 +57,7 @@ func TestQuotaRejectionMustKeepCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	fr := &fakeRunner{}
-	eng := NewEngine(st, fr, policy.NewBroker(), llm.NewScriptedProvider(func(_ llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{Text: "done"}, nil }), Config{Limiter: lim})
+	eng := mustNewEngine(t, st, fr, llm.NewScriptedProvider(func(_ llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{Text: "done"}, nil }), Config{Limiter: lim})
 	params := protocol.ApprovalRespondParams{SessionID: meta.SessionID, ApprovalID: "quota-gate", Decision: protocol.ApprovalAllowOnce}
 	err = eng.RespondApproval(ctx, params)
 	release()
@@ -93,10 +89,7 @@ func TestQuotaRejectionMustKeepCheckpoint(t *testing.T) {
 
 func TestOtherPodRunningMustQueueAndCancel(t *testing.T) {
 	ctx := context.Background()
-	st, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := session.NewMemoryStore()
 	defer st.Close()
 	meta, err := st.CreateSession(ctx, session.SessionMeta{RunnerID: "fake", Model: "fake"})
 	if err != nil {
@@ -106,7 +99,7 @@ func TestOtherPodRunningMustQueueAndCancel(t *testing.T) {
 	if err = st.UpdateTurnState(ctx, meta.SessionID, "pod-a-active-turn", session.TurnRunning); err != nil {
 		t.Fatal(err)
 	}
-	eng := NewEngine(st, &fakeRunner{}, policy.NewBroker(), llm.NewScriptedProvider(func(_ llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{Text: "done"}, nil }), Config{})
+	eng := mustNewEngine(t, st, &fakeRunner{}, llm.NewScriptedProvider(func(_ llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{Text: "done"}, nil }), Config{})
 	if !eng.Cancel(ctx, meta.SessionID) {
 		t.Error("cancel from another pod returned false for running turn")
 	}
@@ -132,18 +125,15 @@ func (p *cancellableProvider) StreamTurn(ctx context.Context, _ llm.StreamReques
 }
 func TestCrossPodCancelReachesExecutingWorker(t *testing.T) {
 	ctx := context.Background()
-	st, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := session.NewMemoryStore()
 	defer st.Close()
 	meta, err := st.CreateSession(ctx, session.SessionMeta{RunnerID: "fake", Model: "fake"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	provider := &cancellableProvider{entered: make(chan struct{}), stopped: make(chan struct{})}
-	first := NewEngine(st, &fakeRunner{}, policy.NewBroker(), provider, Config{})
-	second := NewEngine(st, &fakeRunner{}, policy.NewBroker(), llm.NewScriptedProvider(), Config{})
+	first := mustNewEngine(t, st, &fakeRunner{}, provider, Config{})
+	second := mustNewEngine(t, st, &fakeRunner{}, llm.NewScriptedProvider(), Config{})
 	ch, unsub := st.SubscribeEvents(meta.SessionID)
 	defer unsub()
 	result, err := first.Submit(ctx, protocol.TurnSubmitParams{SessionID: meta.SessionID, Prompt: "blocked"})
@@ -194,7 +184,7 @@ func TestCrossPodCancelReachesExecutingWorker(t *testing.T) {
 
 func TestApprovalPreflightDoesNotConsumeAnotherSessionGate(t *testing.T) {
 	st, meta, ctx := checkpointStore(t, "protected-gate")
-	eng := NewEngine(st, &fakeRunner{}, policy.NewBroker(), llm.NewScriptedProvider(), Config{})
+	eng := mustNewEngine(t, st, &fakeRunner{}, llm.NewScriptedProvider(), Config{})
 	params := protocol.ApprovalRespondParams{SessionID: meta.SessionID, ApprovalID: "protected-gate", Decision: protocol.ApprovalAllowOnce}
 	other := tenant.WithPrincipal(ctx, tenant.Principal{OrgID: "review-org", UserID: "other-user"})
 	if err := eng.RespondApproval(other, params); !errors.Is(err, tenant.ErrForbidden) {
@@ -216,7 +206,7 @@ func TestApprovalPreflightDoesNotConsumeAnotherSessionGate(t *testing.T) {
 func TestQuestionQuotaFailureCanRetryAndCancelledQuestionCannotResume(t *testing.T) {
 	st, meta, ctx := checkpointStore(t, "unused-approval")
 	// Cancel the initial fixture and start a new question turn.
-	eng := NewEngine(st, &fakeRunner{}, policy.NewBroker(), llm.NewScriptedProvider(func(_ llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{Text: "answered"}, nil }), Config{Limiter: tenant.NewLimiter(tenant.QuotaConfig{MaxConcurrentTurnsPerUser: 1})})
+	eng := mustNewEngine(t, st, &fakeRunner{}, llm.NewScriptedProvider(func(_ llm.StreamRequest) (llm.StreamResult, error) { return llm.StreamResult{Text: "answered"}, nil }), Config{Limiter: tenant.NewLimiter(tenant.QuotaConfig{MaxConcurrentTurnsPerUser: 1})})
 	if !eng.Cancel(ctx, meta.SessionID) {
 		t.Fatal("fixture cancel failed")
 	}
@@ -268,18 +258,15 @@ func (p *gatedProvider) StreamTurn(ctx context.Context, req llm.StreamRequest, _
 
 func TestPeerQueueIsDeliveredByExecutingPod(t *testing.T) {
 	ctx := context.Background()
-	st, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := session.NewMemoryStore()
 	defer st.Close()
 	meta, err := st.CreateSession(ctx, session.SessionMeta{RunnerID: "fake", Model: "fake", PermissionMode: protocol.PermissionModeBypass})
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := &gatedProvider{entered: make(chan struct{}, 1), proceed: make(chan struct{})}
-	owner := NewEngine(st, &fakeRunner{}, policy.NewBroker(), p, Config{})
-	peer := NewEngine(st, &fakeRunner{}, policy.NewBroker(), llm.NewScriptedProvider(), Config{})
+	owner := mustNewEngine(t, st, &fakeRunner{}, p, Config{})
+	peer := mustNewEngine(t, st, &fakeRunner{}, llm.NewScriptedProvider(), Config{})
 	ch, unsub := st.SubscribeEvents(meta.SessionID)
 	defer unsub()
 	turn, err := owner.Submit(ctx, protocol.TurnSubmitParams{SessionID: meta.SessionID, Prompt: "first"})
@@ -319,17 +306,14 @@ func TestPeerQueueIsDeliveredByExecutingPod(t *testing.T) {
 
 func TestConcurrentPodsReserveExactlyOneTurn(t *testing.T) {
 	ctx := context.Background()
-	st, err := session.NewMemoryStore()
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := session.NewMemoryStore()
 	defer st.Close()
 	meta, err := st.CreateSession(ctx, session.SessionMeta{RunnerID: "fake", Model: "fake"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	provider := &cancellableProvider{entered: make(chan struct{}), stopped: make(chan struct{})}
-	engines := []*Engine{NewEngine(st, &fakeRunner{}, policy.NewBroker(), provider, Config{}), NewEngine(st, &fakeRunner{}, policy.NewBroker(), provider, Config{})}
+	engines := []*Engine{mustNewEngine(t, st, &fakeRunner{}, provider, Config{}), mustNewEngine(t, st, &fakeRunner{}, provider, Config{})}
 	type result struct {
 		turn protocol.TurnSubmitResult
 		err  error

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/scenario"
 )
 
 // ── 1:1 Enterprise MCP Server Policy (`mcp/serverPolicy.ts` Parity) ──────────
@@ -88,7 +90,7 @@ func matchesMcpEntry(srv McpServerDescriptor, entry McpPolicyEntry) bool {
 	if entry.ServerURL != "" && srv.URL != "" {
 		escaped := regexp.QuoteMeta(entry.ServerURL)
 		pattern := "^" + strings.ReplaceAll(escaped, `\*`, ".*") + "$"
-		if rx, err := regexp.Compile(pattern); err == nil && rx.MatchString(srv.URL) {
+		if protocol.MatchPattern(pattern, srv.URL) {
 			return true
 		}
 	}
@@ -163,6 +165,9 @@ func (m *McpManager) RegisterHTTPServer(ctx context.Context, desc McpServerDescr
 }
 
 func (m *McpManager) ToolSpecs() []llm.ToolSpec {
+	if m == nil {
+		return nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []llm.ToolSpec
@@ -172,7 +177,42 @@ func (m *McpManager) ToolSpecs() []llm.ToolSpec {
 	return out
 }
 
+// Tools adapts every discovered MCP tool into a standard external-effect
+// scenario.Tool backed by m.CallTool, so profiles can inject MCP servers without
+// any engine-level MCP special cases.
+func (m *McpManager) Tools() []scenario.Tool {
+	specs := m.ToolSpecs()
+	if len(specs) == 0 {
+		return nil
+	}
+	out := make([]scenario.Tool, 0, len(specs))
+	for _, spec := range specs {
+		srvName, toolName, ok := ParseMcpToolName(spec.Name)
+		if !ok {
+			continue
+		}
+		srv, tool := srvName, toolName
+		out = append(out, scenario.Tool{
+			Spec:   spec,
+			Effect: protocol.EffectExternal,
+			Handler: scenario.HandlerFuncs{
+				ExecuteFunc: func(ctx context.Context, call scenario.ToolCall) (scenario.ToolResult, error) {
+					resText, isErr, err := m.CallTool(ctx, srv, tool, call.Arguments)
+					if err != nil {
+						return scenario.ToolResult{}, err
+					}
+					return scenario.ToolResult{Output: resText, IsError: isErr}, nil
+				},
+			},
+		})
+	}
+	return out
+}
+
 func (m *McpManager) InstructionsSection() string {
+	if m == nil {
+		return ""
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var blocks []string

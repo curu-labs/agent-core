@@ -2,52 +2,32 @@ package ecosystem
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
-	"regexp"
 	"sync"
 	"time"
+
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/scenario"
 )
 
-// ── Command Hooks Protocol (`hooks/commandExecutor.ts` Parity) ───────────────
+// ── Command Hooks Protocol (Wire types aliased from protocol) ────────────────
 
-type HookEvent string
+type (
+	HookEvent       = protocol.HookEvent
+	HookRule        = protocol.HookRule
+	HookExecRequest = protocol.HookExecRequest
+	HookExecResult  = protocol.HookExecResult
+	HookRunner      = protocol.HookRunner
+)
 
 const (
-	HookPreToolUse  HookEvent = "PreToolUse"
-	HookPostToolUse HookEvent = "PostToolUse"
-	HookStop        HookEvent = "Stop"
+	HookPreToolUse  = protocol.HookPreToolUse
+	HookPostToolUse = protocol.HookPostToolUse
+	HookStop        = protocol.HookStop
 )
 
-type HookRule struct {
-	Event     HookEvent `json:"event"`
-	Matcher   string    `json:"matcher,omitempty"` // optional regex on tool_name
-	Command   string    `json:"command"`
-	TimeoutMs uint64    `json:"timeout_ms,omitempty"`
-}
-
-type HookExecRequest struct {
-	Command   string          `json:"command"`
-	StdinJSON json.RawMessage `json:"stdin_json"`
-	TimeoutMs uint64          `json:"timeout_ms"`
-}
-
-type HookExecResult struct {
-	Kind                string `json:"kind"` // "success" | "blocking" | "non_blocking_error"
-	ExitCode            int    `json:"exit_code"`
-	Stdout              string `json:"stdout"`
-	Stderr              string `json:"stderr"`
-	PermissionBehavior  string `json:"permission_behavior,omitempty"` // "allow" | "deny"
-	BlockingError       string `json:"blocking_error,omitempty"`
-	SystemMessage       string `json:"system_message,omitempty"`
-	PreventContinuation bool   `json:"prevent_continuation"`
-}
-
-type HookRunner interface {
-	ExecHook(ctx context.Context, runnerID string, req HookExecRequest) (HookExecResult, error)
-}
-
+// HookRegistry is a concurrency-safe shared implementation of scenario.HookSource.
 type HookRegistry struct {
 	mu    sync.RWMutex
 	rules []HookRule
@@ -69,8 +49,7 @@ func (h *HookRegistry) MatchingRules(event HookEvent, toolName string) []HookRul
 			continue
 		}
 		if r.Matcher != "" && toolName != "" {
-			rx, err := regexp.Compile(r.Matcher)
-			if err != nil || !rx.MatchString(toolName) {
+			if !protocol.MatchPattern(r.Matcher, toolName) {
 				continue
 			}
 		}
@@ -79,21 +58,9 @@ func (h *HookRegistry) MatchingRules(event HookEvent, toolName string) []HookRul
 	return out
 }
 
-// ── Enterprise Telemetry / Audit Sink (`services/telemetry-platform` Compatible) ─
+// ── Enterprise Telemetry / Audit Sink (Shared scenario.AuditRecorder) ────────
 
-type AuditEvent struct {
-	TimestampMs  int64  `json:"timestamp_ms"`
-	OrgID        string `json:"org_id"`
-	UserID       string `json:"user_id"`
-	SessionID    string `json:"session_id"`
-	TurnID       string `json:"turn_id"`
-	Model        string `json:"model"`
-	Status       string `json:"status"`
-	InputTokens  int    `json:"input_tokens"`
-	OutputTokens int    `json:"output_tokens"`
-	ToolCalls    int    `json:"tool_calls"`
-	DurationMs   int64  `json:"duration_ms"`
-}
+type AuditEvent = scenario.TurnAudit
 
 type AuditSink struct {
 	endpoint string

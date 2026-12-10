@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/curu-labs/agent-core/scenario"
 )
 
 type mockRoundTripper func(req *http.Request) (*http.Response, error)
@@ -123,5 +125,45 @@ func TestBraveWebSearchAndRedirectRejection(t *testing.T) {
 
 	if _, err := mgr.Execute(context.Background(), json.RawMessage(`{"query":"rust async","allowed_domains":["rust-lang.org"]}`)); err == nil || !strings.Contains(err.Error(), "redirect") {
 		t.Fatalf("expected redirect refusal error, got %v", err)
+	}
+}
+
+func TestWebSearchScenarioTool(t *testing.T) {
+	var nilMgr *WebSearchManager
+	if nilMgr.Tool(time.Time{}) != nil {
+		t.Fatal("disabled manager must return nil Tool")
+	}
+	mgr := NewWebSearchManager(WebSearchConfig{
+		Enabled: true,
+		Backend: WebSearchBrave,
+		APIKey:  "brave-key",
+		HTTPClient: &http.Client{
+			Transport: mockRoundTripper(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(`{"web":{"results":[{"title":"Go","url":"https://go.dev","description":"Go programming language"}]}}`)),
+				}, nil
+			}),
+		},
+	})
+	tool := mgr.Tool(time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC))
+	if tool == nil || tool.Op != "web.search" || tool.Handler == nil {
+		t.Fatalf("unexpected tool: %+v", tool)
+	}
+	p := &scenario.Profile{
+		Name:         "test",
+		SystemPrompt: func(scenario.PromptContext) string { return "sys" },
+		Tools:        []scenario.Tool{*tool},
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	pf, err := tool.Handler.Prepare(context.Background(), scenario.ToolCall{Arguments: json.RawMessage(`{"query":"golang spec"}`)})
+	if err != nil || pf.Preview == nil {
+		t.Fatalf("Prepare: pf=%+v err=%v", pf, err)
+	}
+	res, err := tool.Handler.Execute(context.Background(), scenario.ToolCall{Arguments: json.RawMessage(`{"query":"golang spec"}`)})
+	if err != nil || !res.Taint || !strings.Contains(res.Output, "https://go.dev") {
+		t.Fatalf("Execute: res=%+v err=%v", res, err)
 	}
 }

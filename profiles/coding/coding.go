@@ -21,15 +21,27 @@ const Name = "coding"
 // DevicePrefix marks device tools when the session also has a primary computer.
 const DevicePrefix = "local__"
 
+// MCPSource supplies external MCP tools and usage instructions (implemented by
+// *ecosystem.McpManager or custom MCP adapters) without coupling coding to ecosystem.
+type MCPSource interface {
+	Tools() []scenario.Tool
+	InstructionsSection() string
+}
+
 // Options shape the coding profile for one session.
 type Options struct {
+	// Identity overrides the opening identity sentence of the system prompt.
+	// When empty, DefaultIdentity is used (brand-neutral).
+	Identity string
 	// HasPrimary is true when the session has its own sandboxed computer
 	// (SessionRef.PrimaryRunnerID != "").
 	HasPrimary bool
 	// Device is the user's own computer when connected and granted; nil otherwise.
 	Device *scenario.Device
-	// WebSearch is the web search tool spec when a trusted backend is configured.
-	WebSearch *llm.ToolSpec
+	// WebSearch is the pluggable web.search service tool when a trusted backend is configured.
+	WebSearch *scenario.Tool
+	// MCP optionally attaches discovered MCP server tools and their prompt instructions.
+	MCP MCPSource
 	// Exclude drops tools by model-facing name (e.g. a role's allowlist complement).
 	Exclude map[string]bool
 	// Extra tools appended after the coding tools (service tools, MCP adapters).
@@ -80,8 +92,10 @@ func Profile(opts Options) *scenario.Profile {
 	}
 
 	var tools []scenario.Tool
+	seen := make(map[string]bool)
 	add := func(t scenario.Tool) {
-		if !opts.Exclude[t.Spec.Name] {
+		if !opts.Exclude[t.Spec.Name] && !seen[t.Spec.Name] {
+			seen[t.Spec.Name] = true
 			tools = append(tools, t)
 		}
 	}
@@ -109,18 +123,26 @@ func Profile(opts Options) *scenario.Profile {
 		add(engineTool(specs[n]))
 	}
 	if opts.WebSearch != nil {
-		add(scenario.Tool{Spec: *opts.WebSearch, Op: "web.search"})
+		add(*opts.WebSearch)
 	}
 	for _, t := range opts.Extra {
 		add(t)
 	}
+	var mcpInstructions string
+	if opts.MCP != nil {
+		for _, t := range opts.MCP.Tools() {
+			add(t)
+		}
+		mcpInstructions = opts.MCP.InstructionsSection()
+	}
 
 	p := &scenario.Profile{
-		Name:          Name,
-		CompactPrompt: prompt.GetCompactPrompt(""),
-		Tools:         tools,
-		Device:        device,
-		Rules:         opts.Rules,
+		Name:            Name,
+		CompactPrompt:   prompt.GetCompactPrompt(""),
+		MCPInstructions: mcpInstructions,
+		Tools:           tools,
+		Device:          device,
+		Rules:           opts.Rules,
 	}
 	p.SystemPrompt = func(pc scenario.PromptContext) string {
 		appendSys := pc.AppendSystemPrompt
@@ -131,7 +153,8 @@ func Profile(opts Options) *scenario.Profile {
 		if pc.Plan {
 			mode = protocol.PermissionModePlan
 		}
-		return prompt.BuildCliParitySystemPrompt(prompt.SystemPromptOptions{
+		return BuildSystemPrompt(SystemPromptOptions{
+			Identity:           opts.Identity,
 			EnabledTools:       pc.EnabledTools,
 			Snapshot:           pc.Snapshot,
 			Language:           opts.Language,
@@ -154,13 +177,13 @@ func TaskReminder() scenario.Reminder {
 	return scenario.Reminder{
 		Name: "task",
 		Check: func(rc scenario.ReminderContext) (string, bool) {
-			if !prompt.ShouldInjectTaskReminder(rc.Chain, true) {
+			if !ShouldInjectTaskReminder(rc.Chain, true) {
 				return "", false
 			}
 			if rc.Todos == nil {
-				return prompt.BuildTaskReminderMessage(nil), true
+				return BuildTaskReminderMessage(nil), true
 			}
-			return prompt.BuildTaskReminderMessage(rc.Todos()), true
+			return BuildTaskReminderMessage(rc.Todos()), true
 		},
 	}
 }
@@ -170,7 +193,7 @@ func TaskReminder() scenario.Reminder {
 func subagents(specs map[string]llm.ToolSpec) map[string]scenario.Subagent {
 	out := make(map[string]scenario.Subagent, 3)
 	for _, typ := range []string{"Explore", "Plan", "general-purpose"} {
-		def := prompt.LookupSubagentDefinition(typ)
+		def := LookupSubagentDefinition(typ)
 		sa := scenario.Subagent{
 			Type:         def.AgentType,
 			Description:  def.Description,
@@ -193,7 +216,7 @@ func subagents(specs map[string]llm.ToolSpec) map[string]scenario.Subagent {
 }
 
 func specsByName() map[string]llm.ToolSpec {
-	all := llm.CLIParityToolSpecs(nil)
+	all := ToolSpecs(nil)
 	m := make(map[string]llm.ToolSpec, len(all))
 	for _, s := range all {
 		m[s.Name] = s

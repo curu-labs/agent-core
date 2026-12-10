@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 )
@@ -347,4 +348,43 @@ func (a ActivityPayload) Equal(b ActivityPayload) bool {
 		return a.Plan == b.Plan
 	}
 	return *a.Plan == *b.Plan
+}
+
+// ── Command Hooks Wire Contract (`hook.exec`) ────────────────────────────────
+
+type HookEvent string
+
+const (
+	HookPreToolUse  HookEvent = "PreToolUse"
+	HookPostToolUse HookEvent = "PostToolUse"
+	HookStop        HookEvent = "Stop"
+)
+
+type HookRule struct {
+	Event     HookEvent `json:"event"`
+	Matcher   string    `json:"matcher,omitempty"` // optional regex on tool_name
+	Command   string    `json:"command"`
+	TimeoutMs uint64    `json:"timeout_ms,omitempty"`
+}
+
+type HookExecRequest struct {
+	Command   string          `json:"command"`
+	StdinJSON json.RawMessage `json:"stdin_json"`
+	TimeoutMs uint64          `json:"timeout_ms"`
+}
+
+type HookExecResult struct {
+	Kind                string `json:"kind"` // "success" | "blocking" | "non_blocking_error"
+	ExitCode            int    `json:"exit_code"`
+	Stdout              string `json:"stdout"`
+	Stderr              string `json:"stderr"`
+	PermissionBehavior  string `json:"permission_behavior,omitempty"` // "allow" | "deny"
+	BlockingError       string `json:"blocking_error,omitempty"`
+	SystemMessage       string `json:"system_message,omitempty"`
+	PreventContinuation bool   `json:"prevent_continuation"`
+}
+
+// HookRunner executes hook commands on a connected runner.
+type HookRunner interface {
+	ExecHook(ctx context.Context, runnerID string, req HookExecRequest) (HookExecResult, error)
 }

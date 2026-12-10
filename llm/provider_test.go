@@ -72,7 +72,9 @@ func TestAnthropicSSEStreamingParser(t *testing.T) {
 		Messages: []session.Entry{
 			{Role: session.RoleUser, Blocks: []session.ContentBlock{{Type: "text", Text: "Read README"}}},
 		},
-		Tools: BuiltinToolSpecs(),
+		Tools: []ToolSpec{
+			{Name: "fs.read", Description: "Read file", InputSchema: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string"}}}`)},
+		},
 	}, StreamCallbacks{
 		OnTextDelta: func(d string) { deltas = append(deltas, d) },
 	})
@@ -264,7 +266,7 @@ func TestStreamingThinkingInterleavingAndPureThinkingDisconnect(t *testing.T) {
 	}
 }
 
-func TestGatewayBearerAuthAndDefaultModelFallback(t *testing.T) {
+func TestGatewayBearerAuthAndExplicitDefaultModel(t *testing.T) {
 	var gotAuth, gotAPIKey, gotBody string
 	anth := NewAnthropicProvider("https://gateway.example.com", "gateway-auth-tok")
 	anth.UseBearerAuth = true
@@ -285,14 +287,22 @@ func TestGatewayBearerAuthAndDefaultModelFallback(t *testing.T) {
 	if _, err := anth.StreamTurn(context.Background(), StreamRequest{
 		Model:    "",
 		Messages: []session.Entry{{Role: session.RoleUser, Blocks: []session.ContentBlock{{Type: "text", Text: "ping"}}}},
+	}, StreamCallbacks{}); err != ErrModelRequired {
+		t.Fatalf("expected ErrModelRequired when model is unset, got %v", err)
+	}
+
+	anth.DefaultModel = "custom-gateway-model"
+	if _, err := anth.StreamTurn(context.Background(), StreamRequest{
+		Model:    "",
+		Messages: []session.Entry{{Role: session.RoleUser, Blocks: []session.ContentBlock{{Type: "text", Text: "ping"}}}},
 	}, StreamCallbacks{}); err != nil {
 		t.Fatalf("StreamTurn failed: %v", err)
 	}
 	if gotAuth != "Bearer gateway-auth-tok" || gotAPIKey != "" {
 		t.Fatalf("expected Bearer auth without x-api-key, got Authorization=%q x-api-key=%q", gotAuth, gotAPIKey)
 	}
-	if !strings.Contains(gotBody, `"model":"claude-haiku-5.5"`) {
-		t.Fatalf("expected empty model normalized to the default claude-haiku-5.5, got %s", gotBody)
+	if !strings.Contains(gotBody, `"model":"custom-gateway-model"`) {
+		t.Fatalf("expected empty model normalized to configured DefaultModel, got %s", gotBody)
 	}
 }
 
@@ -319,9 +329,14 @@ func TestAnthropicUsageIncludesCachedPrompt(t *testing.T) {
 	}
 }
 
-// Both providers ask for the catalogue's output budget unless the request sets
-// one; models outside the catalogue get defaultMaxOutputTokens.
+// Both providers ask for the configured catalogue's output budget unless the
+// request sets one; models outside the catalogue get DefaultMaxOutputTokens.
 func TestProvidersSendTheCatalogueOutputBudget(t *testing.T) {
+	cat := NewModelCatalog(
+		Model{ID: "tier-light", Tier: "light", MaxOutputTokens: 32_000},
+		Model{ID: "tier-standard", Tier: "standard", MaxOutputTokens: 128_000},
+		Model{ID: "tier-heavy", Tier: "heavy", MaxOutputTokens: 64_000},
+	)
 	sent := func(p Provider, client **http.Client, req StreamRequest) int {
 		t.Helper()
 		var maxTok int
@@ -337,15 +352,19 @@ func TestProvidersSendTheCatalogueOutputBudget(t *testing.T) {
 		return maxTok
 	}
 	anth := NewAnthropicProvider("https://a.local", "k")
+	anth.Catalog = cat
+	anth.DefaultModel = "tier-light"
 	oai := NewOpenAICompatibleProvider("https://o.local", "k")
+	oai.Catalog = cat
+	oai.DefaultModel = "tier-light"
 	cases := []struct {
 		req  StreamRequest
 		want int
 	}{
-		{StreamRequest{Model: "claude-sonnet-5.5"}, 128_000},
-		{StreamRequest{}, 32_000}, // DefaultModel, haiku
-		{StreamRequest{Model: "some-other-model"}, defaultMaxOutputTokens},
-		{StreamRequest{Model: "claude-opus-5.5", MaxTokens: 100}, 100},
+		{StreamRequest{Model: "tier-standard"}, 128_000},
+		{StreamRequest{}, 32_000},
+		{StreamRequest{Model: "some-other-model"}, DefaultMaxOutputTokens},
+		{StreamRequest{Model: "tier-heavy", MaxTokens: 100}, 100},
 	}
 	for _, c := range cases {
 		if got := sent(anth, &anth.Client, c.req); got != c.want {

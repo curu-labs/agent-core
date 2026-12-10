@@ -48,4 +48,25 @@ func TestJWTSignVerifyAndQuotaEnforcement(t *testing.T) {
 		t.Fatalf("bob should not be affected by alice's quota: %v", err)
 	}
 	relBob()
+
+	// Custom TokenVerifierFunc and NoopLimiter plug into the interfaces cleanly.
+	var custom TokenVerifier = TokenVerifierFunc(func(raw string) (Principal, error) {
+		if raw == "api-key-123" {
+			return Principal{OrgID: "custom_org", UserID: "svc_user"}, nil
+		}
+		return Principal{}, ErrUnauthorized
+	})
+	if p, err := custom.VerifyBearer("Bearer api-key-123"); err != nil || p.OrgID != "custom_org" {
+		t.Fatalf("TokenVerifierFunc failed: %+v, %v", p, err)
+	}
+	if _, err := custom.VerifyBearer("Bearer wrong"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("TokenVerifierFunc expected ErrUnauthorized, got %v", err)
+	}
+	noop := NoopLimiter()
+	relNoop, err := noop.AcquireTurnSlot(bob)
+	if err != nil {
+		t.Fatalf("NoopLimiter failed: %v", err)
+	}
+	noop.RecordTokens(bob, 999_999)
+	relNoop()
 }

@@ -1,4 +1,8 @@
-package session
+// Package sqlstore implements session.Store over any database/sql connection
+// pool (PostgreSQL or SQLite dialect) without importing third-party SQL drivers.
+// Use session/postgres or session/sqlite for driver-wired convenience openers,
+// or pass an externally managed *sql.DB directly to New.
+package sqlstore
 
 import (
 	"context"
@@ -14,240 +18,21 @@ import (
 	"github.com/curu-labs/agent-core/cluster"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/queue"
+	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/google/uuid"
-	_ "github.com/jackc/pgx/v5/stdlib"
-	_ "modernc.org/sqlite"
 )
 
-var (
-	ErrSessionNotFound    = errors.New("session not found")
-	ErrEntryNotFound      = errors.New("transcript entry not found")
-	ErrCheckpointNotFound = errors.New("pending turn checkpoint not found")
-)
-
-type Role string
+type Dialect string
 
 const (
-	RoleUser      Role = "user"
-	RoleAssistant Role = "assistant"
-	RoleSystem    Role = "system"
+	DialectSQLite   Dialect = "sqlite"
+	DialectPostgres Dialect = "postgres"
 )
 
-type ContentBlock struct {
-	Type       string          `json:"type"` // "text", "tool_use", "tool_result"
-	Text       string          `json:"text,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
-	ToolName   string          `json:"tool_name,omitempty"`
-	Input      json.RawMessage `json:"input,omitempty"`
-	Content    string          `json:"content,omitempty"`
-	IsError    bool            `json:"is_error,omitempty"`
-}
-
-type PreservedSegment struct {
-	HeadID   string `json:"head_id"`
-	TailID   string `json:"tail_id"`
-	AnchorID string `json:"anchor_id"`
-}
-
-// StreamedThinkingPart stores display-only thinking text and its exact UTF-16 offset
-// relative to `Blocks[BlockIndex]` (matching TS `StreamedThinking` in `packages/agent-core`).
-// Kept out of `Blocks` so model replay never sends unsigned thinking or empty placeholders.
-type StreamedThinkingPart struct {
-	BlockIndex int    `json:"block_index"`
-	TextOffset int    `json:"text_offset"`
-	Text       string `json:"text"`
-}
-
-type Entry struct {
-	ID               string                 `json:"id"`
-	SessionID        string                 `json:"session_id"`
-	TurnID           string                 `json:"turn_id,omitempty"`
-	EventSeq         uint64                 `json:"event_seq,omitempty"`
-	ParentID         string                 `json:"parent_id,omitempty"`
-	Role             Role                   `json:"role"`
-	Subtype          string                 `json:"subtype,omitempty"` // e.g. "compact_boundary"
-	Blocks           []ContentBlock         `json:"blocks"`
-	StreamedThinking []StreamedThinkingPart `json:"streamed_thinking,omitempty"`
-	PreservedSegment *PreservedSegment      `json:"preserved_segment,omitempty"`
-	CreatedAtMs      int64                  `json:"created_at_ms"`
-}
-
-// IsDisplayOnlyThinking returns true when an assistant entry carries streamed thinking
-// for UI history/fork display but has zero model-visible text or tool blocks.
-func (e Entry) IsDisplayOnlyThinking() bool {
-	if e.Role != RoleAssistant || len(e.StreamedThinking) == 0 {
-		return false
-	}
-	for _, b := range e.Blocks {
-		if b.Type == "tool_use" || b.Type == "tool_result" {
-			return false
-		}
-		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-			return false
-		}
-	}
-	return true
-}
-
-type TodoItem struct {
-	Content    string `json:"content"`
-	ActiveForm string `json:"activeForm,omitempty"`
-	Status     string `json:"status"` // "pending" | "in_progress" | "completed"
-}
-
-type TurnStatus string
-
-const (
-	TurnIdle             TurnStatus = "idle"
-	TurnRunning          TurnStatus = "running"
-	TurnAwaitingApproval TurnStatus = "awaiting_approval"
-	TurnAwaitingQuestion TurnStatus = "awaiting_question"
-	TurnRewinding        TurnStatus = "rewinding"
-	TurnCompleted        TurnStatus = "completed"
-	TurnCancelled        TurnStatus = "cancelled"
-	TurnFailed           TurnStatus = "failed"
-)
-
-type SessionMeta struct {
-	SessionID      string                  `json:"session_id"`
-	OrgID          string                  `json:"org_id"`
-	UserID         string                  `json:"user_id"`
-	RunnerID       string                  `json:"runner_id"`
-	Model          string                  `json:"model"`
-	PermissionMode protocol.PermissionMode `json:"permission_mode"`
-	SystemPrompt   string                  `json:"system_prompt"`
-	IsSidechain    bool                    `json:"is_sidechain,omitempty"`
-	ActiveLeafID   string                  `json:"active_leaf_id"`
-	ActiveTurnID   string                  `json:"active_turn_id"`
-	TurnStatus     TurnStatus              `json:"turn_status"`
-	CreatedAtMs    int64                   `json:"created_at_ms"`
-}
-
-// PendingToolCall is serialized into `TurnCheckpoint` so zero goroutines stay parked while
-// waiting hours/days for human approval or AskUserQuestion responses across 1,000+ users.
-type PendingToolCall struct {
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments"`
-}
-
-type TurnCheckpoint struct {
-	GateID           string            `json:"gate_id"`   // approval_id or question_id
-	GateKind         string            `json:"gate_kind"` // "approval" | "question" | "plan_exit" | "delegation" | "takeover"
-	SessionID        string            `json:"session_id"`
-	OrgID            string            `json:"org_id"`
-	UserID           string            `json:"user_id"`
-	TurnID           string            `json:"turn_id"`
-	Iteration        int               `json:"iteration"`
-	RuleKey          string            `json:"rule_key,omitempty"`
-	Reason           string            `json:"reason,omitempty"`
-	Tainted          bool              `json:"tainted,omitempty"`
-	Quiet            bool              `json:"quiet,omitempty"`
-	OutboundRequest  json.RawMessage   `json:"outbound_request,omitempty"`
-	CompletedResults []ContentBlock    `json:"completed_results"`
-	GatedCall        PendingToolCall   `json:"gated_call"`
-	RemainingCalls   []PendingToolCall `json:"remaining_calls"`
-	CreatedAtMs      int64             `json:"created_at_ms"`
-}
-
-// ReapedTurn summarizes an orphaned running turn or expired checkpoint recovered by SQL coordination.
-type ReapedTurn struct {
-	SessionID   string
-	OrgID       string
-	UserID      string
-	TurnID      string
-	GateID      string
-	GateKind    string
-	FinalStatus TurnStatus
-	Reason      string
-}
-
-type SessionSummary struct {
-	SessionID      string                  `json:"session_id"`
-	Title          string                  `json:"title"`
-	RunnerID       string                  `json:"runner_id"`
-	Model          string                  `json:"model"`
-	PermissionMode protocol.PermissionMode `json:"permission_mode"`
-	TurnStatus     TurnStatus              `json:"turn_status"`
-	CreatedAtMs    int64                   `json:"created_at_ms"`
-	UpdatedAtMs    int64                   `json:"updated_at_ms"`
-}
-
-type ConsistentHistorySnapshot struct {
-	Meta             SessionMeta
-	Entries          []Entry
-	Todos            []TodoItem
-	LastSeq          uint64
-	ActiveCheckpoint *TurnCheckpoint
-	Queue            []queue.QueuedItem
-	MilestoneEvents  []protocol.SessionEventParams
-	InflightEvents   []protocol.SessionEventParams
-}
-
-type Store interface {
-	CreateSession(ctx context.Context, meta SessionMeta) (SessionMeta, error)
-	GetSession(ctx context.Context, sessionID string) (SessionMeta, error)
-	GetSessionAuthorized(ctx context.Context, p tenant.Principal, sessionID string) (SessionMeta, error)
-	ReadHistorySnapshot(ctx context.Context, p tenant.Principal, sessionID string) (ConsistentHistorySnapshot, error)
-	ListSessions(ctx context.Context, p tenant.Principal, limit int) ([]SessionSummary, error)
-	DeleteSession(ctx context.Context, p tenant.Principal, sessionID string) error
-	UpdatePermissionMode(ctx context.Context, sessionID string, mode protocol.PermissionMode) error
-	UpdateModel(ctx context.Context, sessionID, model string) error
-	UpdateRunnerID(ctx context.Context, sessionID, runnerID string) error
-	UpdateTurnState(ctx context.Context, sessionID, turnID string, status TurnStatus) error
-	AppendEntry(ctx context.Context, entry Entry) (Entry, error)
-	ProjectActiveChain(ctx context.Context, sessionID string) ([]Entry, error)
-	ForkSession(ctx context.Context, sourceSessionID, fromEntryID string) (SessionMeta, error)
-	RewindSession(ctx context.Context, sessionID, toEntryID string) error
-	BeginRewind(ctx context.Context, sessionID, toEntryID string, rewindConversation bool) (string, error)
-	CompleteRewind(ctx context.Context, sessionID, rewindID, toEntryID string, rewindConversation bool) error
-	AbortRewind(ctx context.Context, sessionID, rewindID string) error
-	CompactSession(ctx context.Context, sessionID, summaryText string, keepRecent int) (Entry, error)
-
-	SetTodos(ctx context.Context, sessionID string, todos []TodoItem) error
-	GetTodos(ctx context.Context, sessionID string) ([]TodoItem, error)
-
-	SaveSessionRule(ctx context.Context, sessionID, ruleKey string) error
-	HasSessionRule(ctx context.Context, sessionID, ruleKey string) (bool, error)
-
-	// Waits registered by wait.for (see SessionWait).
-	SaveWait(ctx context.Context, w SessionWait) error
-	SessionWaits(ctx context.Context, sessionID string) ([]SessionWait, error)
-	MatchWaits(ctx context.Context, kind, key, sessionID string) ([]SessionWait, error)
-	DueWaits(ctx context.Context, nowMs int64, limit int) ([]SessionWait, error)
-	MarkWaitArrived(ctx context.Context, waitID string, payload json.RawMessage, nowMs int64) (bool, error)
-	ClaimWait(ctx context.Context, waitID, turnID string) (SessionWait, error)
-
-	SaveCheckpoint(ctx context.Context, cp TurnCheckpoint) error
-	ClaimCheckpoint(ctx context.Context, gateID string) (TurnCheckpoint, error)
-	Checkpoint(ctx context.Context, gateID string) (TurnCheckpoint, error)
-	ActiveCheckpoint(ctx context.Context, sessionID string) (*TurnCheckpoint, error)
-	ListQueuedMessages(ctx context.Context, sessionID string) ([]queue.QueuedItem, error)
-	RemoveQueuedMessage(ctx context.Context, sessionID, messageID string) (bool, error)
-	ClearQueuedMessages(ctx context.Context, sessionID string) ([]string, error)
-	SteerQueuedMessage(ctx context.Context, sessionID, messageID string) (bool, error)
-	UpdateQueuedMessage(ctx context.Context, sessionID, messageID, prompt string) (bool, error)
-	EnsureTurnIdle(ctx context.Context, sessionID string) error
-	QueueIfBusy(context.Context, string, queue.QueuedItem) (string, bool, error)
-	TryStartTurn(context.Context, string, string) (bool, error)
-	RequestCancel(context.Context, string) (string, bool, []string, error)
-	TurnCancelled(context.Context, string, string) (bool, error)
-	RenewTurnLease(ctx context.Context, sessionID, turnID string, leaseUntilMs int64) error
-	FinishTurn(context.Context, string, string, TurnStatus) (TurnStatus, bool, error)
-	TakeSteering(context.Context, string, string) ([]queue.QueuedItem, error)
-	StartQueuedTurn(context.Context, string, string) (queue.QueuedItem, bool, error)
-
-	AppendEvent(ctx context.Context, sessionID, turnID, kind string, payload any) (protocol.SessionEventParams, error)
-	ListEventsSince(ctx context.Context, sessionID string, afterSeq uint64) ([]protocol.SessionEventParams, error)
-	ListMilestoneEvents(ctx context.Context, sessionID string, upToSeq uint64) ([]protocol.SessionEventParams, error)
-	LatestEventSeq(context.Context, string) (uint64, error)
-	SubscribeEvents(sessionID string) (<-chan protocol.SessionEventParams, func())
-}
-
-// SQLStore supports BOTH PostgreSQL (`pgx` for 1,000+ user multi-pod clusters) and SQLite
-// (`sqlite` for local single-binary dev/testing), paired with an optional hot `cluster.EventBus`.
-type SQLStore struct {
+// Store persists sessions, transcript chains, checkpoints, waits, and milestone
+// events in PostgreSQL or SQLite, optionally paired with a hot cluster.EventBus.
+type Store struct {
 	db         *sql.DB
 	postgres   bool
 	hotBus     cluster.EventBus
@@ -258,68 +43,41 @@ type SQLStore struct {
 	subSeq uint64
 }
 
-func NewPostgresStore(pgDSN string, hotBus cluster.EventBus) (*SQLStore, error) {
-	db, err := sql.Open("pgx", pgDSN)
-	if err != nil {
-		return nil, err
+// New wraps an open *sql.DB in a Store and ensures the schema is initialized.
+func New(db *sql.DB, dialect Dialect, hotBus cluster.EventBus) (*Store, error) {
+	if db == nil {
+		return nil, errors.New("sqlstore: nil *sql.DB")
 	}
-	db.SetMaxOpenConns(32)
-	db.SetMaxIdleConns(8)
-	s := &SQLStore{
+	isPG := dialect == DialectPostgres
+	prefix := "local_"
+	if isPG {
+		prefix = "pod_"
+	}
+	s := &Store{
 		db:         db,
-		postgres:   true,
+		postgres:   isPG,
 		hotBus:     hotBus,
-		instanceID: "pod_" + strings.ReplaceAll(uuid.NewString()[:12], "-", ""),
+		instanceID: prefix + strings.ReplaceAll(uuid.NewString()[:12], "-", ""),
 		subs:       make(map[string]map[uint64]chan protocol.SessionEventParams),
 	}
 	if err := s.initSchema(); err != nil {
-		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func NewSQLiteStore(dsn string) (*SQLStore, error) {
-	return NewSQLiteStoreWithBus(dsn, nil)
-}
-
-func NewSQLiteStoreWithBus(dsn string, hotBus cluster.EventBus) (*SQLStore, error) {
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	s := &SQLStore{
-		db:         db,
-		postgres:   false,
-		hotBus:     hotBus,
-		instanceID: "local_" + strings.ReplaceAll(uuid.NewString()[:12], "-", ""),
-		subs:       make(map[string]map[uint64]chan protocol.SessionEventParams),
-	}
-	if err := s.initSchema(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return s, nil
-}
-
-func NewMemoryStore() (*SQLStore, error) {
-	return NewSQLiteStore(":memory:")
-}
-
-func (s *SQLStore) Close() error {
+func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func (s *SQLStore) Database() (*sql.DB, bool) {
+func (s *Store) Database() (*sql.DB, bool) {
 	if s == nil {
 		return nil, false
 	}
 	return s.db, s.postgres
 }
 
-// rebind converts `?` SQL placeholders into `$1, $2, ...` when running against PostgreSQL.
-func (s *SQLStore) rebind(query string) string {
+func (s *Store) rebind(query string) string {
 	if !s.postgres {
 		return query
 	}
@@ -338,7 +96,7 @@ func (s *SQLStore) rebind(query string) string {
 	return out.String()
 }
 
-func (s *SQLStore) initSchema() error {
+func (s *Store) initSchema() error {
 	autoIncCol := "seq_order INTEGER PRIMARY KEY AUTOINCREMENT"
 	if s.postgres {
 		autoIncCol = "seq_order BIGSERIAL PRIMARY KEY"
@@ -420,7 +178,6 @@ func (s *SQLStore) initSchema() error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
-	// Idempotent migrations for existing databases created prior to newer columns.
 	_, _ = s.db.Exec(`ALTER TABLE entries ADD COLUMN streamed_thinking_json TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE entries ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE entries ADD COLUMN event_seq BIGINT NOT NULL DEFAULT 0`)
@@ -429,7 +186,7 @@ func (s *SQLStore) initSchema() error {
 	return nil
 }
 
-func (s *SQLStore) CreateSession(ctx context.Context, meta SessionMeta) (SessionMeta, error) {
+func (s *Store) CreateSession(ctx context.Context, meta session.SessionMeta) (session.SessionMeta, error) {
 	caller := tenant.FromContext(ctx)
 	if meta.OrgID == "" {
 		meta.OrgID = caller.OrgID
@@ -444,7 +201,7 @@ func (s *SQLStore) CreateSession(ctx context.Context, meta SessionMeta) (Session
 		meta.PermissionMode = protocol.PermissionModeDefault
 	}
 	if meta.TurnStatus == "" {
-		meta.TurnStatus = TurnIdle
+		meta.TurnStatus = session.TurnIdle
 	}
 	if meta.CreatedAtMs == 0 {
 		meta.CreatedAtMs = time.Now().UnixMilli()
@@ -460,8 +217,8 @@ func (s *SQLStore) CreateSession(ctx context.Context, meta SessionMeta) (Session
 	return meta, err
 }
 
-func (s *SQLStore) GetSession(ctx context.Context, sessionID string) (SessionMeta, error) {
-	var m SessionMeta
+func (s *Store) GetSession(ctx context.Context, sessionID string) (session.SessionMeta, error) {
+	var m session.SessionMeta
 	var permMode, turnSt string
 	var side int
 	err := s.db.QueryRowContext(ctx, s.rebind(`
@@ -469,60 +226,59 @@ func (s *SQLStore) GetSession(ctx context.Context, sessionID string) (SessionMet
 		FROM sessions WHERE session_id = ?
 	`), sessionID).Scan(&m.SessionID, &m.OrgID, &m.UserID, &m.RunnerID, &m.Model, &permMode, &m.SystemPrompt, &side, &m.ActiveLeafID, &m.ActiveTurnID, &turnSt, &m.CreatedAtMs)
 	if errors.Is(err, sql.ErrNoRows) {
-		return SessionMeta{}, ErrSessionNotFound
+		return session.SessionMeta{}, session.ErrSessionNotFound
 	}
 	m.PermissionMode = protocol.PermissionMode(permMode)
-	m.TurnStatus = TurnStatus(turnSt)
+	m.TurnStatus = session.TurnStatus(turnSt)
 	m.IsSidechain = side != 0
 	return m, err
 }
 
-// GetSessionAuthorized strictly enforces `(org_id, user_id)` tenant ownership.
-func (s *SQLStore) GetSessionAuthorized(ctx context.Context, p tenant.Principal, sessionID string) (SessionMeta, error) {
+func (s *Store) GetSessionAuthorized(ctx context.Context, p tenant.Principal, sessionID string) (session.SessionMeta, error) {
 	m, err := s.GetSession(ctx, sessionID)
 	if err != nil {
-		return SessionMeta{}, err
+		return session.SessionMeta{}, err
 	}
 	if m.OrgID != p.OrgID || m.UserID != p.UserID {
-		return SessionMeta{}, tenant.ErrForbidden
+		return session.SessionMeta{}, tenant.ErrForbidden
 	}
 	return m, nil
 }
 
-func (s *SQLStore) UpdatePermissionMode(ctx context.Context, sessionID string, mode protocol.PermissionMode) error {
+func (s *Store) UpdatePermissionMode(ctx context.Context, sessionID string, mode protocol.PermissionMode) error {
 	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE sessions SET permission_mode = ? WHERE session_id = ?`), string(mode), sessionID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrSessionNotFound
+		return session.ErrSessionNotFound
 	}
 	return nil
 }
 
-func (s *SQLStore) UpdateModel(ctx context.Context, sessionID, model string) error {
+func (s *Store) UpdateModel(ctx context.Context, sessionID, model string) error {
 	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE sessions SET model = ? WHERE session_id = ?`), model, sessionID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrSessionNotFound
+		return session.ErrSessionNotFound
 	}
 	return nil
 }
 
-func (s *SQLStore) UpdateRunnerID(ctx context.Context, sessionID, runnerID string) error {
+func (s *Store) UpdateRunnerID(ctx context.Context, sessionID, runnerID string) error {
 	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE sessions SET runner_id = ? WHERE session_id = ?`), runnerID, sessionID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrSessionNotFound
+		return session.ErrSessionNotFound
 	}
 	return nil
 }
 
-func (s *SQLStore) ListSessions(ctx context.Context, p tenant.Principal, limit int) ([]SessionSummary, error) {
+func (s *Store) ListSessions(ctx context.Context, p tenant.Principal, limit int) ([]session.SessionSummary, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -538,15 +294,15 @@ func (s *SQLStore) ListSessions(ctx context.Context, p tenant.Principal, limit i
 	}
 	defer rows.Close()
 
-	var rawList []SessionSummary
+	var rawList []session.SessionSummary
 	for rows.Next() {
-		var item SessionSummary
+		var item session.SessionSummary
 		var permMode, turnSt string
 		if err := rows.Scan(&item.SessionID, &item.RunnerID, &item.Model, &permMode, &turnSt, &item.CreatedAtMs); err != nil {
 			return nil, err
 		}
 		item.PermissionMode = protocol.PermissionMode(permMode)
-		item.TurnStatus = TurnStatus(turnSt)
+		item.TurnStatus = session.TurnStatus(turnSt)
 		item.UpdatedAtMs = item.CreatedAtMs
 		item.Title = "New Chat"
 		rawList = append(rawList, item)
@@ -563,7 +319,7 @@ func (s *SQLStore) ListSessions(ctx context.Context, p tenant.Principal, limit i
 			WHERE session_id = ? AND role = 'user' AND subtype = ''
 			ORDER BY seq_order ASC LIMIT 1
 		`), sid).Scan(&blocksStr); err == nil && blocksStr != "" {
-			var blocks []ContentBlock
+			var blocks []session.ContentBlock
 			if json.Unmarshal([]byte(blocksStr), &blocks) == nil {
 				for _, b := range blocks {
 					if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
@@ -591,7 +347,7 @@ func (s *SQLStore) ListSessions(ctx context.Context, p tenant.Principal, limit i
 	return rawList, nil
 }
 
-func (s *SQLStore) DeleteSession(ctx context.Context, p tenant.Principal, sessionID string) error {
+func (s *Store) DeleteSession(ctx context.Context, p tenant.Principal, sessionID string) error {
 	if _, err := s.GetSessionAuthorized(ctx, p, sessionID); err != nil {
 		return err
 	}
@@ -613,7 +369,7 @@ func (s *SQLStore) DeleteSession(ctx context.Context, p tenant.Principal, sessio
 	return tx.Commit()
 }
 
-func (s *SQLStore) UpdateTurnState(ctx context.Context, sessionID, turnID string, status TurnStatus) error {
+func (s *Store) UpdateTurnState(ctx context.Context, sessionID, turnID string, status session.TurnStatus) error {
 	res, err := s.db.ExecContext(ctx, s.rebind(`
 		UPDATE sessions SET active_turn_id = ?, turn_status = ? WHERE session_id = ?
 	`), turnID, string(status), sessionID)
@@ -621,12 +377,12 @@ func (s *SQLStore) UpdateTurnState(ctx context.Context, sessionID, turnID string
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrSessionNotFound
+		return session.ErrSessionNotFound
 	}
 	return nil
 }
 
-func (s *SQLStore) SetTodos(ctx context.Context, sessionID string, todos []TodoItem) error {
+func (s *Store) SetTodos(ctx context.Context, sessionID string, todos []session.TodoItem) error {
 	raw, err := json.Marshal(todos)
 	if err != nil {
 		return err
@@ -635,21 +391,21 @@ func (s *SQLStore) SetTodos(ctx context.Context, sessionID string, todos []TodoI
 	return err
 }
 
-func (s *SQLStore) GetTodos(ctx context.Context, sessionID string) ([]TodoItem, error) {
+func (s *Store) GetTodos(ctx context.Context, sessionID string) ([]session.TodoItem, error) {
 	var raw string
 	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT todos_json FROM sessions WHERE session_id = ?`), sessionID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrSessionNotFound
+		return nil, session.ErrSessionNotFound
 	}
 	if err != nil || raw == "" {
 		return nil, err
 	}
-	var out []TodoItem
+	var out []session.TodoItem
 	_ = json.Unmarshal([]byte(raw), &out)
 	return out, nil
 }
 
-func (s *SQLStore) SaveSessionRule(ctx context.Context, sessionID, ruleKey string) error {
+func (s *Store) SaveSessionRule(ctx context.Context, sessionID, ruleKey string) error {
 	if sessionID == "" || ruleKey == "" {
 		return nil
 	}
@@ -661,7 +417,7 @@ func (s *SQLStore) SaveSessionRule(ctx context.Context, sessionID, ruleKey strin
 	return err
 }
 
-func (s *SQLStore) HasSessionRule(ctx context.Context, sessionID, ruleKey string) (bool, error) {
+func (s *Store) HasSessionRule(ctx context.Context, sessionID, ruleKey string) (bool, error) {
 	if sessionID == "" || ruleKey == "" {
 		return false, nil
 	}
@@ -673,8 +429,7 @@ func (s *SQLStore) HasSessionRule(ctx context.Context, sessionID, ruleKey string
 	return err == nil, err
 }
 
-// SaveCheckpoint parks the running turn atomically with its gate.
-func (s *SQLStore) SaveCheckpoint(ctx context.Context, cp TurnCheckpoint) error {
+func (s *Store) SaveCheckpoint(ctx context.Context, cp session.TurnCheckpoint) error {
 	if cp.CreatedAtMs == 0 {
 		cp.CreatedAtMs = time.Now().UnixMilli()
 	}
@@ -691,8 +446,8 @@ func (s *SQLStore) SaveCheckpoint(ctx context.Context, cp TurnCheckpoint) error 
 	if err != nil {
 		return err
 	}
-	if active != cp.TurnID || status != TurnRunning {
-		return ErrTurnNotActive
+	if active != cp.TurnID || status != session.TurnRunning {
+		return session.ErrTurnNotActive
 	}
 	var cancelled bool
 	if err = tx.QueryRowContext(ctx, s.rebind(`SELECT EXISTS(SELECT 1 FROM turn_cancellations WHERE session_id = ? AND turn_id = ?)`), cp.SessionID, cp.TurnID).Scan(&cancelled); err != nil {
@@ -705,9 +460,9 @@ func (s *SQLStore) SaveCheckpoint(ctx context.Context, cp TurnCheckpoint) error 
 	if err != nil {
 		return err
 	}
-	next := TurnAwaitingApproval
+	next := session.TurnAwaitingApproval
 	if cp.GateKind == "question" {
-		next = TurnAwaitingQuestion
+		next = session.TurnAwaitingQuestion
 	}
 	if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET turn_status = ?, turn_lease_until_ms = 0, turn_owner = '' WHERE session_id = ? AND active_turn_id = ?`), string(next), cp.SessionID, cp.TurnID); err != nil {
 		return err
@@ -715,47 +470,43 @@ func (s *SQLStore) SaveCheckpoint(ctx context.Context, cp TurnCheckpoint) error 
 	return tx.Commit()
 }
 
-// ClaimCheckpoint consumes a gate only after owner and active-turn checks, and
-// reserves execution in the same transaction, serializing with cancellation.
-func (s *SQLStore) ClaimCheckpoint(ctx context.Context, gateID string) (TurnCheckpoint, error) {
+func (s *Store) ClaimCheckpoint(ctx context.Context, gateID string) (session.TurnCheckpoint, error) {
 	cp, err := s.Checkpoint(ctx, gateID)
 	if err != nil {
-		return TurnCheckpoint{}, err
+		return session.TurnCheckpoint{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return TurnCheckpoint{}, err
+		return session.TurnCheckpoint{}, err
 	}
 	defer tx.Rollback()
 	active, status, err := s.lockTurn(ctx, tx, cp.SessionID)
 	if err != nil {
-		return TurnCheckpoint{}, err
+		return session.TurnCheckpoint{}, err
 	}
-	if active != cp.TurnID || (status != TurnAwaitingApproval && status != TurnAwaitingQuestion) {
-		return TurnCheckpoint{}, ErrTurnNotActive
+	if active != cp.TurnID || (status != session.TurnAwaitingApproval && status != session.TurnAwaitingQuestion) {
+		return session.TurnCheckpoint{}, session.ErrTurnNotActive
 	}
 	res, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM turn_checkpoints WHERE gate_id = ? AND session_id = ? AND turn_id = ?`), gateID, cp.SessionID, cp.TurnID)
 	if err != nil {
-		return TurnCheckpoint{}, err
+		return session.TurnCheckpoint{}, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return TurnCheckpoint{}, ErrCheckpointNotFound
+		return session.TurnCheckpoint{}, session.ErrCheckpointNotFound
 	}
-	leaseUntil := time.Now().UnixMilli() + DefaultTurnLeaseMs
+	leaseUntil := time.Now().UnixMilli() + session.DefaultTurnLeaseMs
 	if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET turn_status = 'running', turn_lease_until_ms = ?, turn_owner = ? WHERE session_id = ? AND active_turn_id = ?`), leaseUntil, s.instanceID, cp.SessionID, cp.TurnID); err != nil {
-		return TurnCheckpoint{}, err
+		return session.TurnCheckpoint{}, err
 	}
 	return cp, tx.Commit()
 }
 
-// ExpireStaleCheckpoints reaps pending `turn_checkpoints` older than `cutoffMs` (e.g., 24h TTL)
-// and transitions their parked sessions out of `awaiting_*` so stale gates never accumulate forever.
-func (s *SQLStore) ExpireStaleCheckpoints(ctx context.Context, cutoffMs int64) (int, error) {
+func (s *Store) ExpireStaleCheckpoints(ctx context.Context, cutoffMs int64) (int, error) {
 	reaped, err := s.ExpireStaleCheckpointsDetailed(ctx, cutoffMs)
 	return len(reaped), err
 }
 
-func (s *SQLStore) ExpireStaleCheckpointsDetailed(ctx context.Context, cutoffMs int64) ([]ReapedTurn, error) {
+func (s *Store) ExpireStaleCheckpointsDetailed(ctx context.Context, cutoffMs int64) ([]session.ReapedTurn, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
 		s.rebind(`SELECT gate_id, gate_kind, session_id, org_id, user_id, turn_id FROM turn_checkpoints WHERE created_at_ms <= ? ORDER BY created_at_ms ASC LIMIT 100`),
@@ -784,7 +535,7 @@ func (s *SQLStore) ExpireStaleCheckpointsDetailed(ctx context.Context, cutoffMs 
 		return nil, nil
 	}
 
-	var reaped []ReapedTurn
+	var reaped []session.ReapedTurn
 	for _, it := range list {
 		tx, terr := s.db.BeginTx(ctx, nil)
 		if terr != nil {
@@ -809,14 +560,14 @@ func (s *SQLStore) ExpireStaleCheckpointsDetailed(ctx context.Context, cutoffMs 
 				it.sessionID, it.turnID,
 			)
 			if tx.Commit() == nil {
-				reaped = append(reaped, ReapedTurn{
+				reaped = append(reaped, session.ReapedTurn{
 					SessionID:   it.sessionID,
 					OrgID:       it.orgID,
 					UserID:      it.userID,
 					TurnID:      it.turnID,
 					GateID:      it.gateID,
 					GateKind:    it.gateKind,
-					FinalStatus: TurnFailed,
+					FinalStatus: session.TurnFailed,
 					Reason:      reason,
 				})
 			}
@@ -827,19 +578,19 @@ func (s *SQLStore) ExpireStaleCheckpointsDetailed(ctx context.Context, cutoffMs 
 	return reaped, nil
 }
 
-func (s *SQLStore) AppendEntry(ctx context.Context, entry Entry) (Entry, error) {
+func (s *Store) AppendEntry(ctx context.Context, entry session.Entry) (session.Entry, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return Entry{}, err
+		return session.Entry{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	var currentLeaf string
 	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT active_leaf_id FROM sessions WHERE session_id = ?`), entry.SessionID).Scan(&currentLeaf); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return Entry{}, ErrSessionNotFound
+			return session.Entry{}, session.ErrSessionNotFound
 		}
-		return Entry{}, err
+		return session.Entry{}, err
 	}
 
 	if entry.ID == "" {
@@ -854,13 +605,13 @@ func (s *SQLStore) AppendEntry(ctx context.Context, entry Entry) (Entry, error) 
 
 	blocksRaw, err := json.Marshal(entry.Blocks)
 	if err != nil {
-		return Entry{}, err
+		return session.Entry{}, err
 	}
 	var thinkingRaw string
 	if len(entry.StreamedThinking) > 0 {
 		tb, err := json.Marshal(entry.StreamedThinking)
 		if err != nil {
-			return Entry{}, err
+			return session.Entry{}, err
 		}
 		thinkingRaw = string(tb)
 	}
@@ -868,7 +619,7 @@ func (s *SQLStore) AppendEntry(ctx context.Context, entry Entry) (Entry, error) 
 	if entry.PreservedSegment != nil {
 		b, err := json.Marshal(entry.PreservedSegment)
 		if err != nil {
-			return Entry{}, err
+			return session.Entry{}, err
 		}
 		preservedRaw = string(b)
 	}
@@ -877,15 +628,15 @@ func (s *SQLStore) AppendEntry(ctx context.Context, entry Entry) (Entry, error) 
 		INSERT INTO entries (id, session_id, turn_id, event_seq, parent_id, role, subtype, blocks_json, streamed_thinking_json, preserved_json, created_at_ms)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`), entry.ID, entry.SessionID, entry.TurnID, int64(entry.EventSeq), entry.ParentID, string(entry.Role), entry.Subtype, string(blocksRaw), thinkingRaw, preservedRaw, entry.CreatedAtMs); err != nil {
-		return Entry{}, err
+		return session.Entry{}, err
 	}
 
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET active_leaf_id = ? WHERE session_id = ?`), entry.ID, entry.SessionID); err != nil {
-		return Entry{}, err
+		return session.Entry{}, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return Entry{}, err
+		return session.Entry{}, err
 	}
 	return entry, nil
 }
@@ -895,7 +646,7 @@ type sqlQueryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func (s *SQLStore) loadAllSessionEntriesWith(ctx context.Context, q sqlQueryer, sessionID string) ([]Entry, error) {
+func (s *Store) loadAllSessionEntriesWith(ctx context.Context, q sqlQueryer, sessionID string) ([]session.Entry, error) {
 	rows, err := q.QueryContext(ctx, s.rebind(`
 		SELECT id, session_id, turn_id, event_seq, parent_id, role, subtype, blocks_json, streamed_thinking_json, preserved_json, created_at_ms
 		FROM entries WHERE session_id = ? ORDER BY seq_order ASC
@@ -905,9 +656,9 @@ func (s *SQLStore) loadAllSessionEntriesWith(ctx context.Context, q sqlQueryer, 
 	}
 	defer rows.Close()
 
-	var list []Entry
+	var list []session.Entry
 	for rows.Next() {
-		var e Entry
+		var e session.Entry
 		var eventSeq int64
 		var roleStr, blocksRaw, thinkingRaw, preservedRaw string
 		if err := rows.Scan(&e.ID, &e.SessionID, &e.TurnID, &eventSeq, &e.ParentID, &roleStr, &e.Subtype, &blocksRaw, &thinkingRaw, &preservedRaw, &e.CreatedAtMs); err != nil {
@@ -916,7 +667,7 @@ func (s *SQLStore) loadAllSessionEntriesWith(ctx context.Context, q sqlQueryer, 
 		if eventSeq > 0 {
 			e.EventSeq = uint64(eventSeq)
 		}
-		e.Role = Role(roleStr)
+		e.Role = session.Role(roleStr)
 		if err := json.Unmarshal([]byte(blocksRaw), &e.Blocks); err != nil {
 			return nil, err
 		}
@@ -924,7 +675,7 @@ func (s *SQLStore) loadAllSessionEntriesWith(ctx context.Context, q sqlQueryer, 
 			_ = json.Unmarshal([]byte(thinkingRaw), &e.StreamedThinking)
 		}
 		if preservedRaw != "" {
-			var seg PreservedSegment
+			var seg session.PreservedSegment
 			if err := json.Unmarshal([]byte(preservedRaw), &seg); err == nil {
 				e.PreservedSegment = &seg
 			}
@@ -934,71 +685,11 @@ func (s *SQLStore) loadAllSessionEntriesWith(ctx context.Context, q sqlQueryer, 
 	return list, rows.Err()
 }
 
-func (s *SQLStore) loadAllSessionEntries(ctx context.Context, sessionID string) ([]Entry, error) {
+func (s *Store) loadAllSessionEntries(ctx context.Context, sessionID string) ([]session.Entry, error) {
 	return s.loadAllSessionEntriesWith(ctx, s.db, sessionID)
 }
 
-func projectChainFromEntries(entries []Entry, activeLeafID string) []Entry {
-	if activeLeafID == "" || len(entries) == 0 {
-		return nil
-	}
-	byID := make(map[string]Entry, len(entries))
-	for _, e := range entries {
-		byID[e.ID] = e
-	}
-
-	visited := make(map[string]bool)
-	var rev []Entry
-	currID := activeLeafID
-	for currID != "" {
-		if visited[currID] {
-			break
-		}
-		visited[currID] = true
-		node, ok := byID[currID]
-		if !ok {
-			break
-		}
-		rev = append(rev, node)
-
-		if node.Subtype == "compact_boundary" {
-			if seg := node.PreservedSegment; seg != nil && seg.TailID != "" {
-				var segRev []Entry
-				pCurr := seg.TailID
-				for pCurr != "" && !visited[pCurr] {
-					visited[pCurr] = true
-					pNode, exists := byID[pCurr]
-					if !exists {
-						break
-					}
-					segRev = append(segRev, pNode)
-					if pCurr == seg.HeadID {
-						break
-					}
-					pCurr = pNode.ParentID
-				}
-				if len(segRev) > 0 {
-					boundaryIdx := len(rev) - 1
-					withSeg := make([]Entry, 0, len(rev)+len(segRev))
-					withSeg = append(withSeg, rev[:boundaryIdx]...)
-					withSeg = append(withSeg, segRev...)
-					withSeg = append(withSeg, rev[boundaryIdx])
-					rev = withSeg
-				}
-			}
-			break
-		}
-		currID = node.ParentID
-	}
-
-	chain := make([]Entry, len(rev))
-	for i := range rev {
-		chain[i] = rev[len(rev)-1-i]
-	}
-	return chain
-}
-
-func (s *SQLStore) ProjectActiveChain(ctx context.Context, sessionID string) ([]Entry, error) {
+func (s *Store) ProjectActiveChain(ctx context.Context, sessionID string) ([]session.Entry, error) {
 	meta, err := s.GetSession(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -1010,13 +701,10 @@ func (s *SQLStore) ProjectActiveChain(ctx context.Context, sessionID string) ([]
 	if err != nil {
 		return nil, err
 	}
-	return projectChainFromEntries(entries, meta.ActiveLeafID), nil
+	return session.ProjectChainFromEntries(entries, meta.ActiveLeafID), nil
 }
 
-// ReadHistorySnapshot reads session metadata, active transcript chain, todos, active approval/question
-// checkpoint, pending queue, and milestone events inside ONE repeatable-read SQL transaction, bounding
-// any hot-bus transient deltas to the pre-transaction sequence so `last_seq` never skips a gate or turn event.
-func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Principal, sessionID string) (ConsistentHistorySnapshot, error) {
+func (s *Store) ReadHistorySnapshot(ctx context.Context, caller tenant.Principal, sessionID string) (session.ConsistentHistorySnapshot, error) {
 	var preTxHotSeq uint64
 	if s.hotBus != nil {
 		preTxHotSeq, _ = s.hotBus.LatestSequence(ctx, sessionID)
@@ -1028,11 +716,11 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 	}
 	tx, err := s.db.BeginTx(ctx, txOpts)
 	if err != nil {
-		return ConsistentHistorySnapshot{}, err
+		return session.ConsistentHistorySnapshot{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var meta SessionMeta
+	var meta session.SessionMeta
 	var permMode, turnSt, todosRaw string
 	var side int
 	err = tx.QueryRowContext(ctx, s.rebind(`
@@ -1054,30 +742,30 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 		&meta.CreatedAtMs,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ConsistentHistorySnapshot{}, ErrSessionNotFound
+		return session.ConsistentHistorySnapshot{}, session.ErrSessionNotFound
 	}
 	if err != nil {
-		return ConsistentHistorySnapshot{}, err
+		return session.ConsistentHistorySnapshot{}, err
 	}
 	if meta.OrgID != caller.OrgID || meta.UserID != caller.UserID {
-		return ConsistentHistorySnapshot{}, tenant.ErrForbidden
+		return session.ConsistentHistorySnapshot{}, tenant.ErrForbidden
 	}
 	meta.PermissionMode = protocol.PermissionMode(permMode)
-	meta.TurnStatus = TurnStatus(turnSt)
+	meta.TurnStatus = session.TurnStatus(turnSt)
 	meta.IsSidechain = side != 0
 
-	var todos []TodoItem
+	var todos []session.TodoItem
 	if todosRaw != "" {
 		_ = json.Unmarshal([]byte(todosRaw), &todos)
 	}
 
-	var entries []Entry
+	var entries []session.Entry
 	if meta.ActiveLeafID != "" {
 		allEntries, eErr := s.loadAllSessionEntriesWith(ctx, tx, sessionID)
 		if eErr != nil {
-			return ConsistentHistorySnapshot{}, eErr
+			return session.ConsistentHistorySnapshot{}, eErr
 		}
-		entries = projectChainFromEntries(allEntries, meta.ActiveLeafID)
+		entries = session.ProjectChainFromEntries(allEntries, meta.ActiveLeafID)
 	}
 
 	var entryMaxSeq uint64
@@ -1087,8 +775,8 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 		}
 	}
 
-	var activeCP *TurnCheckpoint
-	if meta.ActiveTurnID != "" && (meta.TurnStatus == TurnAwaitingApproval || meta.TurnStatus == TurnAwaitingQuestion) {
+	var activeCP *session.TurnCheckpoint
+	if meta.ActiveTurnID != "" && (meta.TurnStatus == session.TurnAwaitingApproval || meta.TurnStatus == session.TurnAwaitingQuestion) {
 		var cpRaw string
 		cpErr := tx.QueryRowContext(
 			ctx,
@@ -1097,12 +785,12 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 			meta.ActiveTurnID,
 		).Scan(&cpRaw)
 		if cpErr == nil && cpRaw != "" {
-			var parsed TurnCheckpoint
+			var parsed session.TurnCheckpoint
 			if json.Unmarshal([]byte(cpRaw), &parsed) == nil {
 				activeCP = &parsed
 			}
 		} else if cpErr != nil && !errors.Is(cpErr, sql.ErrNoRows) {
-			return ConsistentHistorySnapshot{}, cpErr
+			return session.ConsistentHistorySnapshot{}, cpErr
 		}
 	}
 
@@ -1112,20 +800,20 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 		sessionID,
 	)
 	if err != nil {
-		return ConsistentHistorySnapshot{}, err
+		return session.ConsistentHistorySnapshot{}, err
 	}
 	var queueItems []queue.QueuedItem
 	for qRows.Next() {
 		var item queue.QueuedItem
 		if err := qRows.Scan(&item.UUID, &item.Prompt, &item.Priority); err != nil {
 			qRows.Close()
-			return ConsistentHistorySnapshot{}, err
+			return session.ConsistentHistorySnapshot{}, err
 		}
 		queueItems = append(queueItems, item)
 	}
 	if err := qRows.Err(); err != nil {
 		qRows.Close()
-		return ConsistentHistorySnapshot{}, err
+		return session.ConsistentHistorySnapshot{}, err
 	}
 	qRows.Close()
 
@@ -1135,7 +823,7 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 		sessionID,
 	)
 	if err != nil {
-		return ConsistentHistorySnapshot{}, err
+		return session.ConsistentHistorySnapshot{}, err
 	}
 	var sqlEvents []protocol.SessionEventParams
 	sqlMaxSeq := entryMaxSeq
@@ -1144,7 +832,7 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 		var payloadStr string
 		if err := evRows.Scan(&ev.TurnID, &ev.Seq, &ev.TimestampMs, &ev.Kind, &payloadStr); err != nil {
 			evRows.Close()
-			return ConsistentHistorySnapshot{}, err
+			return session.ConsistentHistorySnapshot{}, err
 		}
 		ev.SessionID = sessionID
 		ev.Payload = json.RawMessage(payloadStr)
@@ -1155,7 +843,7 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 	}
 	if err := evRows.Err(); err != nil {
 		evRows.Close()
-		return ConsistentHistorySnapshot{}, err
+		return session.ConsistentHistorySnapshot{}, err
 	}
 	evRows.Close()
 	_ = tx.Rollback()
@@ -1173,7 +861,7 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 			bySeq[ev.Seq] = ev
 		}
 	}
-	if s.hotBus != nil && (meta.TurnStatus == TurnRunning || meta.TurnStatus == TurnAwaitingApproval || meta.TurnStatus == TurnAwaitingQuestion) {
+	if s.hotBus != nil && (meta.TurnStatus == session.TurnRunning || meta.TurnStatus == session.TurnAwaitingApproval || meta.TurnStatus == session.TurnAwaitingQuestion) {
 		if hotEvents, hErr := s.hotBus.ReplaySince(ctx, sessionID, entryMaxSeq); hErr == nil {
 			for _, ev := range hotEvents {
 				if ev.Seq > entryMaxSeq && ev.Seq <= upperSeq {
@@ -1190,10 +878,10 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 				lastSeq = ev.Seq
 			}
 		}
-		sortEventsBySeq(inflightCandidates)
+		session.SortEventsBySeq(inflightCandidates)
 	}
 
-	return ConsistentHistorySnapshot{
+	return session.ConsistentHistorySnapshot{
 		Meta:             meta,
 		Entries:          entries,
 		Todos:            todos,
@@ -1205,22 +893,10 @@ func (s *SQLStore) ReadHistorySnapshot(ctx context.Context, caller tenant.Princi
 	}, nil
 }
 
-func sortEventsBySeq(events []protocol.SessionEventParams) {
-	for i := 1; i < len(events); i++ {
-		cur := events[i]
-		j := i - 1
-		for j >= 0 && events[j].Seq > cur.Seq {
-			events[j+1] = events[j]
-			j--
-		}
-		events[j+1] = cur
-	}
-}
-
-func (s *SQLStore) ForkSession(ctx context.Context, sourceSessionID, fromEntryID string) (SessionMeta, error) {
+func (s *Store) ForkSession(ctx context.Context, sourceSessionID, fromEntryID string) (session.SessionMeta, error) {
 	src, err := s.GetSession(ctx, sourceSessionID)
 	if err != nil {
-		return SessionMeta{}, err
+		return session.SessionMeta{}, err
 	}
 	targetLeaf := fromEntryID
 	if targetLeaf == "" {
@@ -1229,19 +905,19 @@ func (s *SQLStore) ForkSession(ctx context.Context, sourceSessionID, fromEntryID
 
 	all, err := s.loadAllSessionEntries(ctx, sourceSessionID)
 	if err != nil {
-		return SessionMeta{}, err
+		return session.SessionMeta{}, err
 	}
-	byID := make(map[string]Entry, len(all))
+	byID := make(map[string]session.Entry, len(all))
 	for _, e := range all {
 		byID[e.ID] = e
 	}
 	if targetLeaf != "" {
 		if _, ok := byID[targetLeaf]; !ok {
-			return SessionMeta{}, ErrEntryNotFound
+			return session.SessionMeta{}, session.ErrEntryNotFound
 		}
 	}
 
-	var rev []Entry
+	var rev []session.Entry
 	curr := targetLeaf
 	seen := map[string]bool{}
 	for curr != "" && !seen[curr] {
@@ -1270,7 +946,7 @@ func (s *SQLStore) ForkSession(ctx context.Context, sourceSessionID, fromEntryID
 		curr = e.ParentID
 	}
 
-	newSession, err := s.CreateSession(ctx, SessionMeta{
+	newSession, err := s.CreateSession(ctx, session.SessionMeta{
 		OrgID:          src.OrgID,
 		UserID:         src.UserID,
 		RunnerID:       src.RunnerID,
@@ -1279,7 +955,7 @@ func (s *SQLStore) ForkSession(ctx context.Context, sourceSessionID, fromEntryID
 		SystemPrompt:   src.SystemPrompt,
 	})
 	if err != nil {
-		return SessionMeta{}, err
+		return session.SessionMeta{}, err
 	}
 
 	idRemap := make(map[string]string, len(rev))
@@ -1287,15 +963,15 @@ func (s *SQLStore) ForkSession(ctx context.Context, sourceSessionID, fromEntryID
 		orig := rev[i]
 		newID := "msg_" + uuid.NewString()
 		idRemap[orig.ID] = newID
-		var clonedSeg *PreservedSegment
+		var clonedSeg *session.PreservedSegment
 		if orig.PreservedSegment != nil {
-			clonedSeg = &PreservedSegment{
+			clonedSeg = &session.PreservedSegment{
 				HeadID:   idRemap[orig.PreservedSegment.HeadID],
 				TailID:   idRemap[orig.PreservedSegment.TailID],
 				AnchorID: idRemap[orig.PreservedSegment.AnchorID],
 			}
 		}
-		cloned := Entry{
+		cloned := session.Entry{
 			ID:               newID,
 			SessionID:        newSession.SessionID,
 			TurnID:           orig.TurnID,
@@ -1307,13 +983,13 @@ func (s *SQLStore) ForkSession(ctx context.Context, sourceSessionID, fromEntryID
 			PreservedSegment: clonedSeg,
 		}
 		if _, err := s.AppendEntry(ctx, cloned); err != nil {
-			return SessionMeta{}, err
+			return session.SessionMeta{}, err
 		}
 	}
 	return s.GetSession(ctx, newSession.SessionID)
 }
 
-func (s *SQLStore) RewindSession(ctx context.Context, sessionID, toEntryID string) error {
+func (s *Store) RewindSession(ctx context.Context, sessionID, toEntryID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1324,14 +1000,14 @@ func (s *SQLStore) RewindSession(ctx context.Context, sessionID, toEntryID strin
 	if err != nil {
 		return err
 	}
-	if turnBusy(status) {
-		return ErrTurnNotActive
+	if session.TurnBusy(status) {
+		return session.ErrTurnNotActive
 	}
 	if toEntryID != "" {
 		var exists int
 		err := tx.QueryRowContext(ctx, s.rebind(`SELECT 1 FROM entries WHERE id = ? AND session_id = ?`), toEntryID, sessionID).Scan(&exists)
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrEntryNotFound
+			return session.ErrEntryNotFound
 		}
 		if err != nil {
 			return err
@@ -1345,51 +1021,46 @@ func (s *SQLStore) RewindSession(ctx context.Context, sessionID, toEntryID strin
 	return tx.Commit()
 }
 
-func (s *SQLStore) CompactSession(ctx context.Context, sessionID, summaryText string, keepRecent int) (Entry, error) {
+func (s *Store) CompactSession(ctx context.Context, sessionID, summaryText string, keepRecent int) (session.Entry, error) {
 	chain, err := s.ProjectActiveChain(ctx, sessionID)
 	if err != nil {
-		return Entry{}, err
+		return session.Entry{}, err
 	}
 	latestSeq, _ := s.LatestEventSeq(ctx, sessionID)
-	var seg *PreservedSegment
+	var seg *session.PreservedSegment
 	if keepRecent > 0 && len(chain) > keepRecent {
 		slice := chain[len(chain)-keepRecent:]
-		seg = &PreservedSegment{
+		seg = &session.PreservedSegment{
 			HeadID:   slice[0].ID,
 			TailID:   slice[len(slice)-1].ID,
 			AnchorID: slice[0].ParentID,
 		}
 	}
-	boundary := Entry{
-		SessionID: sessionID,
-		EventSeq:  latestSeq,
-		ParentID:  "",
-		Role:      RoleUser,
-		Subtype:   "compact_boundary",
-		Blocks: []ContentBlock{
-			{Type: "text", Text: summaryText},
-		},
+	boundary := session.Entry{
+		SessionID:        sessionID,
+		EventSeq:         latestSeq,
+		ParentID:         "",
+		Role:             session.RoleUser,
+		Subtype:          "compact_boundary",
+		Blocks:           []session.ContentBlock{{Type: "text", Text: summaryText}},
 		PreservedSegment: seg,
 	}
 	return s.AppendEntry(ctx, boundary)
 }
 
-// AppendEvent routes hot-path events (`text_delta`, `tool_stream`) exclusively through `hotBus`
-// when configured (protecting Postgres/SQLite from token-level write storms at 1,000+ user scale!).
-func (s *SQLStore) AppendEvent(ctx context.Context, sessionID, turnID, kind string, payload any) (protocol.SessionEventParams, error) {
+func (s *Store) AppendEvent(ctx context.Context, sessionID, turnID, kind string, payload any) (protocol.SessionEventParams, error) {
 	if s.hotBus != nil {
-		if memBus, ok := s.hotBus.(*cluster.MemoryEventBus); ok {
+		if adv, ok := s.hotBus.(cluster.SequenceAdvancer); ok {
 			var sqlMax uint64
 			if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?`), sessionID).Scan(&sqlMax); err == nil && sqlMax > 0 {
-				memBus.EnsureMinSequence(sessionID, sqlMax)
+				adv.EnsureMinSequence(sessionID, sqlMax)
 			}
 		}
 		evt, err := s.hotBus.Publish(ctx, sessionID, turnID, kind, payload)
 		if err != nil {
 			return protocol.SessionEventParams{}, err
 		}
-		// Persist coarse milestone events to cold SQL audit table (upsert-safe across restarts).
-		if !isHotTransientEvent(kind) {
+		if !session.IsHotTransientEvent(kind) {
 			q := `INSERT INTO events (session_id, seq, turn_id, timestamp_ms, kind, payload_json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (session_id, seq) DO NOTHING`
 			_, _ = s.db.ExecContext(ctx, s.rebind(q), sessionID, evt.Seq, turnID, int64(evt.TimestampMs), kind, string(evt.Payload))
 		}
@@ -1411,7 +1082,7 @@ func (s *SQLStore) AppendEvent(ctx context.Context, sessionID, turnID, kind stri
 	var seq uint64
 	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT next_seq FROM sessions WHERE session_id = ?`), sessionID).Scan(&seq); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return protocol.SessionEventParams{}, ErrSessionNotFound
+			return protocol.SessionEventParams{}, session.ErrSessionNotFound
 		}
 		return protocol.SessionEventParams{}, err
 	}
@@ -1452,11 +1123,7 @@ func (s *SQLStore) AppendEvent(ctx context.Context, sessionID, turnID, kind stri
 	return evt, nil
 }
 
-func isHotTransientEvent(kind string) bool {
-	return kind == "text_delta" || kind == "thinking_delta" || kind == "tool_stream"
-}
-
-func (s *SQLStore) ListEventsSince(ctx context.Context, sessionID string, afterSeq uint64) ([]protocol.SessionEventParams, error) {
+func (s *Store) ListEventsSince(ctx context.Context, sessionID string, afterSeq uint64) ([]protocol.SessionEventParams, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(`
 		SELECT turn_id, seq, timestamp_ms, kind, payload_json
 		FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC
@@ -1506,11 +1173,11 @@ func (s *SQLStore) ListEventsSince(ctx context.Context, sessionID string, afterS
 	for _, ev := range bySeq {
 		merged = append(merged, ev)
 	}
-	sortEventsBySeq(merged)
+	session.SortEventsBySeq(merged)
 	return merged, nil
 }
 
-func (s *SQLStore) ListMilestoneEvents(ctx context.Context, sessionID string, upToSeq uint64) ([]protocol.SessionEventParams, error) {
+func (s *Store) ListMilestoneEvents(ctx context.Context, sessionID string, upToSeq uint64) ([]protocol.SessionEventParams, error) {
 	query := `SELECT turn_id, seq, timestamp_ms, kind, payload_json FROM events WHERE session_id = ?`
 	args := []any{sessionID}
 	if upToSeq > 0 {
@@ -1538,7 +1205,7 @@ func (s *SQLStore) ListMilestoneEvents(ctx context.Context, sessionID string, up
 	return out, rows.Err()
 }
 
-func (s *SQLStore) LatestEventSeq(ctx context.Context, sessionID string) (uint64, error) {
+func (s *Store) LatestEventSeq(ctx context.Context, sessionID string) (uint64, error) {
 	var sqlSeq uint64
 	sqlErr := s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?`), sessionID).Scan(&sqlSeq)
 	if s.hotBus != nil {
@@ -1557,7 +1224,7 @@ func (s *SQLStore) LatestEventSeq(ctx context.Context, sessionID string) (uint64
 	return sqlSeq, sqlErr
 }
 
-func (s *SQLStore) SubscribeEvents(sessionID string) (<-chan protocol.SessionEventParams, func()) {
+func (s *Store) SubscribeEvents(sessionID string) (<-chan protocol.SessionEventParams, func()) {
 	if s.hotBus != nil {
 		return s.hotBus.Subscribe(sessionID)
 	}
