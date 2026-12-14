@@ -1,0 +1,16 @@
+[package]
+name = "vbot-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+portable-pty.workspace = true
+thiserror.workspace = true
+vbot-protocol = { path = "../vbot-protocol" }
+vbot-sandbox = { path = "../vbot-sandbox" }
+vte.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

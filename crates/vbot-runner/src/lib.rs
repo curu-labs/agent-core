@@ -1,0 +1,1438 @@
+//! Homogeneous VBot Edge/VM Runner engine:
+//! - Outbound WebSocket JSON-RPC 2.0 connection to Go Control Plane (`vbot-controld`)
+//! - Idempotency key deduplication (`idempotency_key` cache + in-flight coalescing)
+//! - Concurrent tool execution (`fs.*`, `search.*`, `bash.exec`, `workspace.snapshot`, `pty.*`)
+//! - Live `tool.stream` chunk notifications & `tool.cancel` propagation
+
+pub mod ws;
+
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use vbot_fs::{
+    edit_file_tracked_with_history, read_file_tracked, write_file_tracked_with_history,
+    SessionFileHistory, SessionFileStateTracker, WorkspaceGuard,
+};
+use vbot_protocol::*;
+use vbot_pty::PtyManager;
+use vbot_sandbox::{execute_bash_controlled, execute_command_hook, BackgroundTaskPool};
+use vbot_search::{
+    collect_workspace_snapshot, glob_confined, grep_confined, GrepOptions, GrepOutputMode,
+};
+use ws::{WsClient, WsConnectionControl, WsFrame};
+
+/// The control plane does not speak this runner's protocol major. Reconnecting cannot
+/// help, so callers should stop and surface the message, which says what to upgrade.
+#[derive(Debug, Clone)]
+pub struct ProtocolMismatch(pub String);
+
+impl std::fmt::Display for ProtocolMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProtocolMismatch {}
+
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    pub runner_id: String,
+    pub mode: RunnerMode,
+    pub workspace_root: PathBuf,
+    pub auth_token: Option<String>,
+}
+
+impl RunnerConfig {
+    /// Reported as `sandboxed` in `runner.register`: a cloud VM / Coder workspace is an
+    /// isolated sandbox, a desktop runner works directly on the user's own machine.
+    pub fn sandboxed(&self) -> bool {
+        self.mode == RunnerMode::CloudVm
+    }
+}
+
+/// Default maximum number of completed `idempotency_key` results retained in memory.
+pub const DEFAULT_IDEMPOTENCY_MAX_COMPLETED: usize = 1024;
+
+/// Default time-to-live for completed `idempotency_key` results before eviction.
+pub const DEFAULT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(3600);
+
+#[derive(Default)]
+struct InFlightCall {
+    outcome: Mutex<Option<Option<ToolExecuteResult>>>,
+    cvar: Condvar,
+}
+
+impl InFlightCall {
+    fn resolve(&self, result: Option<ToolExecuteResult>) {
+        let mut slot = self.outcome.lock().unwrap();
+        *slot = Some(result);
+        self.cvar.notify_all();
+    }
+
+    fn wait(&self) -> Option<ToolExecuteResult> {
+        let mut slot = self.outcome.lock().unwrap();
+        loop {
+            if let Some(ref res) = *slot {
+                return res.clone();
+            }
+            slot = self.cvar.wait(slot).unwrap();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum IdempotencyEntry {
+    InFlight(Arc<InFlightCall>),
+    Completed {
+        result: ToolExecuteResult,
+        completed_at: Instant,
+        seq: u64,
+    },
+}
+
+#[derive(Default)]
+struct IdempotencyState {
+    entries: HashMap<String, IdempotencyEntry>,
+    order: VecDeque<(String, u64)>,
+    completed_count: usize,
+    next_seq: u64,
+}
+
+impl IdempotencyState {
+    fn prune_expired(&mut self, now: Instant, ttl: Duration) {
+        while let Some((front_key, front_seq)) = self.order.front() {
+            match self.entries.get(front_key) {
+                Some(IdempotencyEntry::Completed {
+                    completed_at, seq, ..
+                }) if *seq == *front_seq => {
+                    if now.saturating_duration_since(*completed_at) >= ttl {
+                        let key = front_key.clone();
+                        self.order.pop_front();
+                        self.entries.remove(&key);
+                        self.completed_count = self.completed_count.saturating_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    self.order.pop_front();
+                }
+            }
+        }
+    }
+
+    fn evict_to_fit(&mut self, target_completed: usize) {
+        while self.completed_count > target_completed {
+            let Some((front_key, front_seq)) = self.order.pop_front() else {
+                break;
+            };
+            let should_remove = matches!(
+                self.entries.get(&front_key),
+                Some(IdempotencyEntry::Completed { seq, .. }) if *seq == front_seq
+            );
+            if should_remove {
+                self.entries.remove(&front_key);
+                self.completed_count = self.completed_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn compact_order_if_needed(&mut self, max_completed: usize) {
+        let cap = max_completed.saturating_mul(2).max(64);
+        if self.order.len() <= cap {
+            return;
+        }
+        let entries = &self.entries;
+        self.order.retain(|(k, seq)| {
+            matches!(
+                entries.get(k),
+                Some(IdempotencyEntry::Completed { seq: cur, .. }) if cur == seq
+            )
+        });
+    }
+}
+
+/// Ensures retried `tool.execute` calls with the same `idempotency_key` never re-run
+/// side-effecting operations (`fs.write`, `fs.edit`, `bash.exec`), while bounding memory
+/// growth via completed-entry capacity and TTL eviction.
+#[derive(Clone)]
+pub struct IdempotencyStore {
+    state: Arc<Mutex<IdempotencyState>>,
+    max_completed: usize,
+    ttl: Duration,
+}
+
+impl Default for IdempotencyStore {
+    fn default() -> Self {
+        Self::with_limits(DEFAULT_IDEMPOTENCY_MAX_COMPLETED, DEFAULT_IDEMPOTENCY_TTL)
+    }
+}
+
+impl IdempotencyStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_limits(max_completed: usize, ttl: Duration) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(IdempotencyState::default())),
+            max_completed,
+            ttl,
+        }
+    }
+
+    pub fn completed_len(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        state.prune_expired(Instant::now(), self.ttl);
+        state.completed_count
+    }
+
+    /// Returns `Some(cached_result)` if already completed (or waits if currently in-flight),
+    /// or `None` after marking the key `InFlight` so the caller executes it once.
+    pub fn acquire_or_wait(&self, key: &str, execution_id: &str) -> Option<ToolExecuteResult> {
+        if key.is_empty() {
+            return None;
+        }
+        loop {
+            let flight = {
+                let now = Instant::now();
+                let mut state = self.state.lock().unwrap();
+                state.prune_expired(now, self.ttl);
+                match state.entries.get(key) {
+                    Some(IdempotencyEntry::Completed {
+                        result,
+                        completed_at,
+                        ..
+                    }) if now.saturating_duration_since(*completed_at) < self.ttl => {
+                        let mut hit = result.clone();
+                        hit.execution_id = execution_id.to_string();
+                        hit.cached = true;
+                        return Some(hit);
+                    }
+                    Some(IdempotencyEntry::Completed { .. }) => {
+                        state.entries.remove(key);
+                        state.completed_count = state.completed_count.saturating_sub(1);
+                        state.entries.insert(
+                            key.to_string(),
+                            IdempotencyEntry::InFlight(Arc::new(InFlightCall::default())),
+                        );
+                        return None;
+                    }
+                    Some(IdempotencyEntry::InFlight(flight)) => flight.clone(),
+                    None => {
+                        state.entries.insert(
+                            key.to_string(),
+                            IdempotencyEntry::InFlight(Arc::new(InFlightCall::default())),
+                        );
+                        return None;
+                    }
+                }
+            };
+
+            if let Some(mut hit) = flight.wait() {
+                hit.execution_id = execution_id.to_string();
+                hit.cached = true;
+                return Some(hit);
+            }
+        }
+    }
+
+    pub fn complete(&self, key: &str, result: ToolExecuteResult) {
+        if key.is_empty() {
+            return;
+        }
+        let flight = {
+            let now = Instant::now();
+            let mut state = self.state.lock().unwrap();
+            state.prune_expired(now, self.ttl);
+
+            let prev = state.entries.remove(key);
+            let flight = match prev {
+                Some(IdempotencyEntry::InFlight(f)) => Some(f),
+                Some(IdempotencyEntry::Completed { .. }) => {
+                    state.completed_count = state.completed_count.saturating_sub(1);
+                    None
+                }
+                None => None,
+            };
+
+            if self.max_completed > 0 && !self.ttl.is_zero() {
+                state.evict_to_fit(self.max_completed - 1);
+                state.next_seq += 1;
+                let seq = state.next_seq;
+                state.entries.insert(
+                    key.to_string(),
+                    IdempotencyEntry::Completed {
+                        result: result.clone(),
+                        completed_at: now,
+                        seq,
+                    },
+                );
+                state.order.push_back((key.to_string(), seq));
+                state.completed_count += 1;
+                state.compact_order_if_needed(self.max_completed);
+            }
+
+            flight
+        };
+
+        if let Some(flight) = flight {
+            flight.resolve(Some(result));
+        }
+    }
+
+    pub fn abort_inflight(&self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        let flight = {
+            let mut state = self.state.lock().unwrap();
+            if matches!(state.entries.get(key), Some(IdempotencyEntry::InFlight(_))) {
+                match state.entries.remove(key) {
+                    Some(IdempotencyEntry::InFlight(f)) => Some(f),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(flight) = flight {
+            flight.resolve(None);
+        }
+    }
+}
+
+struct IdempotencyGuard<'a> {
+    store: &'a IdempotencyStore,
+    key: String,
+    settled: bool,
+}
+
+impl<'a> IdempotencyGuard<'a> {
+    fn new(store: &'a IdempotencyStore, key: &str) -> Self {
+        Self {
+            store,
+            key: key.to_string(),
+            settled: key.is_empty(),
+        }
+    }
+
+    fn finish(mut self, result: ToolExecuteResult) {
+        self.settled = true;
+        let is_transient_stop = result.status == ToolStatus::Cancelled
+            || (result.status == ToolStatus::Error && result.output == "runner is stopped");
+        if is_transient_stop {
+            self.store.abort_inflight(&self.key);
+        } else {
+            self.store.complete(&self.key, result);
+        }
+    }
+}
+
+impl Drop for IdempotencyGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.store.abort_inflight(&self.key);
+        }
+    }
+}
+
+#[derive(Default)]
+struct RunnerLifecycle {
+    stopped: bool,
+    generation: u64,
+    requests: usize,
+}
+
+struct RequestPermit(Arc<(Mutex<RunnerLifecycle>, Condvar)>);
+impl Drop for RequestPermit {
+    fn drop(&mut self) {
+        let (state, idle) = &*self.0;
+        state.lock().unwrap().requests -= 1;
+        idle.notify_all();
+    }
+}
+
+#[derive(Clone)]
+pub struct RunnerEngine {
+    guard: WorkspaceGuard,
+    lifecycle: Arc<(Mutex<RunnerLifecycle>, Condvar)>,
+    connection: Arc<Mutex<Option<WsConnectionControl>>>,
+    session_worktrees: Arc<Mutex<HashMap<String, WorkspaceGuard>>>,
+    file_states: SessionFileStateTracker,
+    file_history: SessionFileHistory,
+    bg_tasks: BackgroundTaskPool,
+    pty_mgr: PtyManager,
+    idempotency: IdempotencyStore,
+    active_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl RunnerEngine {
+    pub fn new(workspace_root: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let guard = WorkspaceGuard::new(workspace_root.into())?;
+        Ok(Self {
+            guard,
+            lifecycle: Arc::new((Mutex::new(RunnerLifecycle::default()), Condvar::new())),
+            connection: Arc::new(Mutex::new(None)),
+            session_worktrees: Arc::new(Mutex::new(HashMap::new())),
+            file_states: SessionFileStateTracker::new(),
+            file_history: SessionFileHistory::new(),
+            bg_tasks: BackgroundTaskPool::new(),
+            pty_mgr: PtyManager::new(),
+            idempotency: IdempotencyStore::new(),
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn acquire_request(&self, generation: u64) -> Option<RequestPermit> {
+        let mut state = self.lifecycle.0.lock().unwrap();
+        if state.stopped || state.generation != generation { return None; }
+        state.requests += 1;
+        Some(RequestPermit(self.lifecycle.clone()))
+    }
+
+    /// Stops accepting work, closes the live tunnel, and waits for accepted work to quiesce.
+    /// A failed wait leaves the runner stopped; callers must not switch the workspace on error.
+    pub fn stop(&self, timeout: Duration) -> anyhow::Result<()> {
+        {
+            let mut state = self.lifecycle.0.lock().unwrap();
+            state.stopped = true;
+            state.generation += 1;
+        }
+        if let Some(connection) = self.connection.lock().unwrap().take() { connection.shutdown(); }
+        for flag in self.active_cancels.lock().unwrap().values() { flag.store(true, Ordering::Relaxed); }
+        self.bg_tasks.request_stop_all();
+        let deadline = Instant::now() + timeout;
+        let (lock, idle) = &*self.lifecycle;
+        let mut state = lock.lock().unwrap();
+        while state.requests != 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                anyhow::bail!("runner is still stopping; workspace was not switched");
+            };
+            state = idle.wait_timeout(state, remaining).unwrap().0;
+        }
+        drop(state);
+        self.pty_mgr.close_all();
+        anyhow::ensure!(self.bg_tasks.stop_all(deadline.saturating_duration_since(Instant::now())), "background tasks are still stopping; workspace was not switched");
+        Ok(())
+    }
+
+    pub fn resume(&self) -> anyhow::Result<()> {
+        let mut state = self.lifecycle.0.lock().unwrap();
+        anyhow::ensure!(state.requests == 0, "runner still has active requests");
+        anyhow::ensure!(self.bg_tasks.is_idle(), "background tasks are still stopping");
+        state.stopped = false;
+        Ok(())
+    }
+
+    /// Commit a connection change only while idle, excluding new work until the
+    /// old engine has been retired. A failed callback leaves the engine unchanged.
+    /// Returns false for active tools, background jobs, or interactive PTYs.
+    pub fn stop_if_idle_with<F>(&self, before_stop: F) -> anyhow::Result<bool>
+    where F: FnOnce() -> anyhow::Result<()> {
+        let mut state = self.lifecycle.0.lock().unwrap();
+        if state.requests != 0 || !self.bg_tasks.is_idle() || self.pty_mgr.has_live_sessions() {
+            return Ok(false);
+        }
+        before_stop()?;
+        state.stopped = true;
+        state.generation += 1;
+        drop(state);
+        if let Some(connection) = self.connection.lock().unwrap().take() { connection.shutdown(); }
+        self.pty_mgr.close_all();
+        Ok(true)
+    }
+
+    fn effective_guard(&self, session_id: &str) -> WorkspaceGuard {
+        if !session_id.is_empty() {
+            if let Some(wt) = self.session_worktrees.lock().unwrap().get(session_id) {
+                return wt.clone();
+            }
+        }
+        self.guard.clone()
+    }
+
+    pub fn bind_session_worktree(
+        &self,
+        session_id: &str,
+        worktree_path: &std::path::Path,
+    ) -> Result<(), vbot_fs::FsToolError> {
+        if session_id.is_empty() {
+            return Ok(());
+        }
+        let path_str = worktree_path.to_string_lossy();
+        let confined = self.guard.resolve_confined(&path_str, false)?;
+        let wt_guard = WorkspaceGuard::new(confined)?;
+        self.session_worktrees
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), wt_guard);
+        Ok(())
+    }
+
+    pub fn unbind_session_worktree(&self, session_id: &str) {
+        if !session_id.is_empty() {
+            self.session_worktrees.lock().unwrap().remove(session_id);
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active_cancels.lock().unwrap().len()
+    }
+
+    pub fn cancel_execution(&self, execution_id: &str) -> bool {
+        if let Some(flag) = self.active_cancels.lock().unwrap().get(execution_id) {
+            flag.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Executes any incoming Cloud -> Runner RPC request synchronously on a worker thread.
+    pub fn handle_request<F>(&self, req: RpcRequest, emit_notification: F) -> RpcResponse
+    where
+        F: Fn(RpcNotification) + Send + Sync + 'static,
+    {
+        let generation = self.lifecycle.0.lock().unwrap().generation;
+        self.handle_request_in_generation(req, emit_notification, generation)
+    }
+
+    fn handle_request_in_generation<F>(&self, req: RpcRequest, emit_notification: F, generation: u64) -> RpcResponse
+    where F: Fn(RpcNotification) + Send + Sync + 'static {
+        let id = req.id.clone();
+        let Some(_permit) = self.acquire_request(generation) else {
+            return RpcResponse::err(id, RpcError::internal("runner is stopped"));
+        };
+        match req.method.as_str() {
+            "workspace.snapshot" => {
+                let params: WorkspaceSnapshotParams = req
+                    .params
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                match collect_workspace_snapshot(&self.guard, &params) {
+                    Ok(snap) => RpcResponse::ok(id, snap).unwrap(),
+                    Err(e) => RpcResponse::err(id, RpcError::internal(e.to_string())),
+                }
+            }
+            "tool.cancel" => {
+                let Some(params_val) = req.params else {
+                    return RpcResponse::err(id, RpcError::invalid_params("missing params"));
+                };
+                let Ok(params) = serde_json::from_value::<ToolCancelParams>(params_val) else {
+                    return RpcResponse::err(id, RpcError::invalid_params("invalid ToolCancelParams"));
+                };
+                let cancelled = self.cancel_execution(&params.execution_id);
+                RpcResponse::ok(id, ToolCancelResult { cancelled }).unwrap()
+            }
+            "tool.execute" => {
+                let Some(params_val) = req.params else {
+                    return RpcResponse::err(id, RpcError::invalid_params("missing params"));
+                };
+                let params: ToolExecuteParams = match serde_json::from_value(params_val) {
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::err(id, RpcError::invalid_params(e.to_string())),
+                };
+                let res = self.execute_tool(params, emit_notification);
+                RpcResponse::ok(id, res).unwrap()
+            }
+            "pty.open" => {
+                let Some(v) = req.params else {
+                    return RpcResponse::err(id, RpcError::invalid_params("missing params"));
+                };
+                let Ok(p) = serde_json::from_value::<PtyOpenParams>(v) else {
+                    return RpcResponse::err(id, RpcError::invalid_params("invalid PtyOpenParams"));
+                };
+                let cwd = match p.cwd.as_deref() {
+                    Some(sub) => match self.guard.resolve_confined(sub, false) {
+                        Ok(dir) => dir,
+                        Err(e) => return RpcResponse::err(id, RpcError::invalid_params(e.to_string())),
+                    },
+                    None => self.guard.root().to_path_buf(),
+                };
+                let seq = Arc::new(AtomicU64::new(0));
+                let open_res = self.pty_mgr.open(&p.pty_id, &cwd, p.rows, p.cols, move |pty_id, chunk| {
+                    let s = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Ok(notif) = RpcNotification::new(
+                        "tool.stream",
+                        ToolStreamParams {
+                            execution_id: pty_id.to_string(),
+                            idempotency_key: String::new(),
+                            stream: StreamChannel::Pty,
+                            seq: s,
+                            chunk: chunk.to_string(),
+                            eof: false,
+                        },
+                    ) {
+                        emit_notification(notif);
+                    }
+                });
+                match open_res {
+                    Ok(()) => RpcResponse::ok(id, json!({ "opened": true })).unwrap(),
+                    Err(e) => RpcResponse::err(id, RpcError::internal(e.to_string())),
+                }
+            }
+            "pty.input" => {
+                let Ok(p) = serde_json::from_value::<PtyInputParams>(req.params.unwrap_or_default()) else {
+                    return RpcResponse::err(id, RpcError::invalid_params("invalid PtyInputParams"));
+                };
+                match self.pty_mgr.write_input(&p.pty_id, &p.data) {
+                    Ok(()) => RpcResponse::ok(id, json!({ "ok": true })).unwrap(),
+                    Err(e) => RpcResponse::err(id, RpcError::internal(e.to_string())),
+                }
+            }
+            "pty.resize" => {
+                let Ok(p) = serde_json::from_value::<PtyResizeParams>(req.params.unwrap_or_default()) else {
+                    return RpcResponse::err(id, RpcError::invalid_params("invalid PtyResizeParams"));
+                };
+                match self.pty_mgr.resize(&p.pty_id, p.rows, p.cols) {
+                    Ok(()) => RpcResponse::ok(id, json!({ "ok": true })).unwrap(),
+                    Err(e) => RpcResponse::err(id, RpcError::internal(e.to_string())),
+                }
+            }
+            "pty.snapshot" => {
+                let Ok(p) = serde_json::from_value::<PtySnapshotParams>(req.params.unwrap_or_default()) else {
+                    return RpcResponse::err(id, RpcError::invalid_params("invalid PtySnapshotParams"));
+                };
+                match self.pty_mgr.snapshot(&p.pty_id) {
+                    Ok(snap) => RpcResponse::ok(id, snap).unwrap(),
+                    Err(e) => RpcResponse::err(id, RpcError::internal(e.to_string())),
+                }
+            }
+            "pty.close" => {
+                let Ok(p) = serde_json::from_value::<PtySnapshotParams>(req.params.unwrap_or_default()) else {
+                    return RpcResponse::err(id, RpcError::invalid_params("invalid pty_id"));
+                };
+                match self.pty_mgr.close(&p.pty_id) {
+                    Ok(()) => RpcResponse::ok(id, json!({ "closed": true })).unwrap(),
+                    Err(e) => RpcResponse::err(id, RpcError::internal(e.to_string())),
+                }
+            }
+            "workspace.rewind" => {
+                let Ok(p) = serde_json::from_value::<WorkspaceRewindParams>(req.params.unwrap_or_default()) else {
+                    return RpcResponse::err(id, RpcError::invalid_params("invalid WorkspaceRewindParams"));
+                };
+                let g = self.effective_guard(&p.session_id);
+                match self.file_history.rewind_turns(
+                    &g,
+                    Some(&self.file_states),
+                    &p.session_id,
+                    &p.from_turn_id,
+                    &p.turn_ids,
+                ) {
+                    Ok(rep) => RpcResponse::ok(
+                        id,
+                        WorkspaceRewindResult {
+                            restored_files: rep.restored_files,
+                            deleted_new_files: rep.deleted_new_files,
+                            failed_files: rep
+                                .failed_files
+                                .into_iter()
+                                .map(|(path, reason)| [path, reason])
+                                .collect(),
+                        },
+                    )
+                    .unwrap(),
+                    Err(e) => RpcResponse::err(id, RpcError::internal(e.to_string())),
+                }
+            }
+            "hook.exec" => {
+                let Ok(p) = serde_json::from_value::<HookExecParams>(req.params.unwrap_or_default()) else {
+                    return RpcResponse::err(id, RpcError::invalid_params("invalid HookExecParams"));
+                };
+                let dur = Duration::from_millis(p.timeout_ms.clamp(100, 600_000));
+                match execute_command_hook(&p.command, self.guard.root(), &p.stdin_json, dur) {
+                    Ok(res) => RpcResponse::ok(id, res).unwrap(),
+                    Err(e) => RpcResponse::err(id, RpcError::internal(e.to_string())),
+                }
+            }
+            other => RpcResponse::err(id, RpcError::method_not_found(other)),
+        }
+    }
+
+    pub fn execute_tool<F>(&self, params: ToolExecuteParams, emit_notification: F) -> ToolExecuteResult
+    where
+        F: Fn(RpcNotification) + Send + Sync,
+    {
+        let generation = self.lifecycle.0.lock().unwrap().generation;
+        let Some(_permit) = self.acquire_request(generation) else { return err_result(params.execution_id, "runner is stopped"); };
+        if let Some(cached) = self
+            .idempotency
+            .acquire_or_wait(&params.idempotency_key, &params.execution_id)
+        {
+            return cached;
+        }
+        let idem_guard = IdempotencyGuard::new(&self.idempotency, &params.idempotency_key);
+
+        let lifecycle = self.lifecycle.0.lock().unwrap();
+        let cancel_flag = Arc::new(AtomicBool::new(lifecycle.stopped));
+        self.active_cancels
+            .lock()
+            .unwrap()
+            .insert(params.execution_id.clone(), cancel_flag.clone());
+        drop(lifecycle);
+
+        let result = self.dispatch_tool_inner(&params, cancel_flag, &emit_notification);
+
+        self.active_cancels
+            .lock()
+            .unwrap()
+            .remove(&params.execution_id);
+        idem_guard.finish(result.clone());
+        result
+    }
+
+    fn dispatch_tool_inner<F>(
+        &self,
+        params: &ToolExecuteParams,
+        cancel_flag: Arc<AtomicBool>,
+        emit_notification: &F,
+    ) -> ToolExecuteResult
+    where
+        F: Fn(RpcNotification) + Send + Sync,
+    {
+        let args = &params.arguments;
+        let exec_id = params.execution_id.clone();
+        if cancel_flag.load(Ordering::Relaxed) { return err_result(exec_id, "runner is stopped"); }
+        let active_guard = self.effective_guard(&params.session_id);
+
+        let tool_name = resolve_runner_tool(&params.tool_name)
+            .map(|t| t.name)
+            .unwrap_or(params.tool_name.as_str());
+        match tool_name {
+            "fs.read" => {
+                let Some(path) = str_arg(args, &["file_path", "path"]) else {
+                    return err_result(exec_id, "missing file_path");
+                };
+                let offset = u64_arg(args, "offset").map(|v| v as usize);
+                let limit = u64_arg(args, "limit").map(|v| v as usize);
+                match read_file_tracked(
+                    &active_guard,
+                    Some(&self.file_states),
+                    &params.session_id,
+                    path,
+                    offset,
+                    limit,
+                ) {
+                    Ok(out) => ToolExecuteResult {
+                        execution_id: exec_id,
+                        status: ToolStatus::Ok,
+                        output: out.content,
+                        unified_diff: None,
+                        exit_code: Some(0),
+                        cached: false,
+                    },
+                    Err(e) => err_result(exec_id, e.to_string()),
+                }
+            }
+            "fs.read_raw" => {
+                use base64::Engine as _;
+                let Some(path) = str_arg(args, &["file_path", "path"]) else {
+                    return err_result(exec_id, "missing file_path");
+                };
+                match active_guard.resolve_confined(path, false) {
+                    Ok(resolved) => match std::fs::read(&resolved) {
+                        Ok(bytes) => {
+                            if bytes.len() > 10 * 1024 * 1024 {
+                                return err_result(exec_id, "file exceeds 10 MiB raw limit");
+                            }
+                            ToolExecuteResult {
+                                execution_id: exec_id,
+                                status: ToolStatus::Ok,
+                                output: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                                unified_diff: None,
+                                exit_code: Some(0),
+                                cached: false,
+                            }
+                        }
+                        Err(e) => err_result(exec_id, e.to_string()),
+                    },
+                    Err(e) => denied_result(exec_id, e.to_string()),
+                }
+            }
+            "fs.write_raw" => {
+                use base64::Engine as _;
+                let Some(path) = str_arg(args, &["file_path", "path"]) else {
+                    return err_result(exec_id, "missing file_path");
+                };
+                let Some(b64) = str_arg(args, &["content_base64", "content"]) else {
+                    return err_result(exec_id, "missing content_base64");
+                };
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+                    return err_result(exec_id, "invalid base64 payload");
+                };
+                if bytes.len() > 10 * 1024 * 1024 {
+                    return err_result(exec_id, "upload exceeds 10 MiB limit");
+                }
+                match active_guard.resolve_confined(path, true) {
+                    Ok(resolved) => {
+                        if let Some(parent) = resolved.parent() {
+                            if let Err(e) = std::fs::create_dir_all(parent) {
+                                return err_result(exec_id, e.to_string());
+                            }
+                        }
+                        match std::fs::write(&resolved, &bytes) {
+                            Ok(()) => ToolExecuteResult {
+                                execution_id: exec_id,
+                                status: ToolStatus::Ok,
+                                output: format!("Uploaded {} ({} bytes)", path, bytes.len()),
+                                unified_diff: None,
+                                exit_code: Some(0),
+                                cached: false,
+                            },
+                            Err(e) => err_result(exec_id, e.to_string()),
+                        }
+                    }
+                    Err(e) => denied_result(exec_id, e.to_string()),
+                }
+            }
+            "fs.write" => {
+                let Some(path) = str_arg(args, &["file_path", "path"]) else {
+                    return err_result(exec_id, "missing file_path");
+                };
+                let Some(content) = str_arg(args, &["content"]) else {
+                    return err_result(exec_id, "missing content");
+                };
+                match write_file_tracked_with_history(
+                    &active_guard,
+                    Some(&self.file_states),
+                    Some(&self.file_history),
+                    &params.session_id,
+                    &params.turn_id,
+                    path,
+                    content,
+                ) {
+                    Ok(m) => ToolExecuteResult {
+                        execution_id: exec_id,
+                        status: ToolStatus::Ok,
+                        output: format!("Wrote {}", m.relative_path),
+                        unified_diff: Some(m.unified_diff),
+                        exit_code: Some(0),
+                        cached: false,
+                    },
+                    Err(vbot_fs::FsToolError::ScopeEscape { workspace, requested }) => {
+                        denied_result(exec_id, format!("scope escape ({workspace}): {requested}"))
+                    }
+                    Err(vbot_fs::FsToolError::ProtectedWritePath(p)) => {
+                        denied_result(exec_id, format!("protected write path: {p}"))
+                    }
+                    Err(e) => err_result(exec_id, e.to_string()),
+                }
+            }
+            "fs.edit" => {
+                let Some(path) = str_arg(args, &["file_path", "path"]) else {
+                    return err_result(exec_id, "missing file_path");
+                };
+                let Some(old_s) = str_arg(args, &["old_string"]) else {
+                    return err_result(exec_id, "missing old_string");
+                };
+                let Some(new_s) = str_arg(args, &["new_string"]) else {
+                    return err_result(exec_id, "missing new_string");
+                };
+                let replace_all = args
+                    .get("replace_all")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match edit_file_tracked_with_history(
+                    &active_guard,
+                    Some(&self.file_states),
+                    Some(&self.file_history),
+                    &params.session_id,
+                    &params.turn_id,
+                    path,
+                    old_s,
+                    new_s,
+                    replace_all,
+                ) {
+                    Ok(m) => ToolExecuteResult {
+                        execution_id: exec_id,
+                        status: ToolStatus::Ok,
+                        output: format!(
+                            "Updated {} ({} replacement{})",
+                            m.relative_path,
+                            m.replacements,
+                            if m.replacements == 1 { "" } else { "s" }
+                        ),
+                        unified_diff: Some(m.unified_diff),
+                        exit_code: Some(0),
+                        cached: false,
+                    },
+                    Err(vbot_fs::FsToolError::ScopeEscape { workspace, requested }) => {
+                        denied_result(exec_id, format!("scope escape ({workspace}): {requested}"))
+                    }
+                    Err(vbot_fs::FsToolError::ProtectedWritePath(p)) => {
+                        denied_result(exec_id, format!("protected write path: {p}"))
+                    }
+                    Err(e) => err_result(exec_id, e.to_string()),
+                }
+            }
+            "search.glob" => {
+                let Some(pattern) = str_arg(args, &["pattern"]) else {
+                    return err_result(exec_id, "missing pattern");
+                };
+                let subpath = str_arg(args, &["path", "subpath"]);
+                let limit = u64_arg(args, "limit").unwrap_or(200) as usize;
+                match glob_confined(&active_guard, pattern, subpath, limit) {
+                    Ok(files) => ToolExecuteResult {
+                        execution_id: exec_id,
+                        status: ToolStatus::Ok,
+                        output: files.join("\n"),
+                        unified_diff: None,
+                        exit_code: Some(0),
+                        cached: false,
+                    },
+                    Err(e) => err_result(exec_id, e.to_string()),
+                }
+            }
+            "search.grep" => {
+                let Some(pattern) = str_arg(args, &["pattern"]) else {
+                    return err_result(exec_id, "missing pattern");
+                };
+                let mode = match str_arg(args, &["output_mode", "mode"]).unwrap_or("content") {
+                    "files_with_matches" => GrepOutputMode::FilesWithMatches,
+                    "count" => GrepOutputMode::Count,
+                    _ => GrepOutputMode::Content,
+                };
+                let opts = GrepOptions {
+                    pattern: pattern.to_string(),
+                    subpath: str_arg(args, &["path", "subpath"]).map(String::from),
+                    file_glob: str_arg(args, &["glob"]).map(String::from),
+                    case_insensitive: args
+                        .get("case_insensitive")
+                        .or_else(|| args.get("-i"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    mode,
+                    context_lines: u64_arg(args, "context").unwrap_or(0) as usize,
+                    head_limit: u64_arg(args, "head_limit").unwrap_or(200) as usize,
+                };
+                match grep_confined(&active_guard, &opts) {
+                    Ok(out) => ToolExecuteResult {
+                        execution_id: exec_id,
+                        status: ToolStatus::Ok,
+                        output: out,
+                        unified_diff: None,
+                        exit_code: Some(0),
+                        cached: false,
+                    },
+                    Err(e) => err_result(exec_id, e.to_string()),
+                }
+            }
+            "bash.exec" => {
+                let Some(cmd) = str_arg(args, &["command"]) else {
+                    return err_result(exec_id, "missing command");
+                };
+                let cwd = match str_arg(args, &["cwd"]) {
+                    Some(sub) => match active_guard.resolve_confined(sub, false) {
+                        Ok(d) => d,
+                        Err(e) => return denied_result(exec_id, e.to_string()),
+                    },
+                    None => active_guard.root().to_path_buf(),
+                };
+                let timeout = Duration::from_millis(params.timeout_ms.clamp(100, 600_000));
+
+                // Background execution mode (`run_in_background: true`)
+                if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+                    return match self.bg_tasks.spawn_background(cmd, &cwd, timeout, &params.sandbox_policy) {
+                        Ok(task_id) => ToolExecuteResult {
+                            execution_id: exec_id,
+                            status: ToolStatus::Ok,
+                            output: format!(
+                                "Command started in background with task_id={task_id}. Use TaskOutput(task_id=\"{task_id}\") to inspect output or TaskStop(task_id=\"{task_id}\") to terminate."
+                            ),
+                            unified_diff: None,
+                            exit_code: Some(0),
+                            cached: false,
+                        },
+                        Err(vbot_sandbox::SandboxExecError::PolicyBlocked { code, reason }) => {
+                            denied_result(exec_id, format!("[{code}] {reason}"))
+                        }
+                        Err(e) => err_result(exec_id, e.to_string()),
+                    };
+                }
+
+                let mut seq = 0u64;
+                let exec_id_cb = exec_id.clone();
+                let idem_cb = params.idempotency_key.clone();
+
+                match execute_bash_controlled(
+                    cmd,
+                    &cwd,
+                    timeout,
+                    &params.sandbox_policy,
+                    cancel_flag,
+                    |stream, chunk| {
+                        seq += 1;
+                        if let Ok(notif) = RpcNotification::new(
+                            "tool.stream",
+                            ToolStreamParams {
+                                execution_id: exec_id_cb.clone(),
+                                idempotency_key: idem_cb.clone(),
+                                stream,
+                                seq,
+                                chunk: chunk.to_string(),
+                                eof: false,
+                            },
+                        ) {
+                            emit_notification(notif);
+                        }
+                    },
+                ) {
+                    Ok(out) => {
+                        let status = if out.cancelled {
+                            ToolStatus::Cancelled
+                        } else if out.timed_out || out.exit_code != 0 {
+                            ToolStatus::Error
+                        } else {
+                            ToolStatus::Ok
+                        };
+                        let mut text = out.combined_output;
+                        if out.timed_out {
+                            text.push_str("\n[command timed out]");
+                        }
+                        ToolExecuteResult {
+                            execution_id: exec_id,
+                            status,
+                            output: text,
+                            unified_diff: None,
+                            exit_code: Some(out.exit_code),
+                            cached: false,
+                        }
+                    }
+                    Err(vbot_sandbox::SandboxExecError::PolicyBlocked { code, reason }) => {
+                        denied_result(exec_id, format!("[{code}] {reason}"))
+                    }
+                    Err(e) => err_result(exec_id, e.to_string()),
+                }
+            }
+            "bash.task_output" => {
+                let Some(task_id) = str_arg(args, &["task_id"]) else {
+                    return err_result(exec_id, "missing task_id");
+                };
+                let offset = u64_arg(args, "offset").unwrap_or(0) as usize;
+                let block = args.get("block").and_then(Value::as_bool).unwrap_or(false);
+                let wait_ms = u64_arg(args, "timeout").unwrap_or(5_000).clamp(50, 60_000);
+                match self.bg_tasks.poll_output(task_id, offset, block, Duration::from_millis(wait_ms)) {
+                    Some(snap) => ToolExecuteResult {
+                        execution_id: exec_id,
+                        status: ToolStatus::Ok,
+                        output: serde_json::to_string(&snap).unwrap_or_default(),
+                        unified_diff: None,
+                        exit_code: snap.exit_code,
+                        cached: false,
+                    },
+                    None => err_result(exec_id, format!("background task not found: {task_id}")),
+                }
+            }
+            "bash.task_stop" => {
+                let Some(task_id) = str_arg(args, &["task_id"]) else {
+                    return err_result(exec_id, "missing task_id");
+                };
+                if self.bg_tasks.stop_task(task_id) {
+                    ToolExecuteResult {
+                        execution_id: exec_id,
+                        status: ToolStatus::Ok,
+                        output: format!("Stopped background task {task_id}"),
+                        unified_diff: None,
+                        exit_code: Some(0),
+                        cached: false,
+                    }
+                } else {
+                    err_result(exec_id, format!("background task not found: {task_id}"))
+                }
+            }
+            unknown => err_result(exec_id, format!("unsupported tool: {unknown}")),
+        }
+    }
+
+    /// Connects to the Go Control Plane (`ws://.../ws/runner`), performs `runner.register`,
+    /// spawns periodic heartbeats, and serves bidirectional tool RPCs until disconnected.
+    pub fn serve_websocket_session(&self, url: &str, cfg: &RunnerConfig) -> anyhow::Result<()> {
+        self.serve_websocket_session_with_status(url, cfg, &AtomicBool::new(false))
+    }
+
+    pub fn serve_websocket_session_with_status(&self, url: &str, cfg: &RunnerConfig, connected: &AtomicBool) -> anyhow::Result<()> {
+        let generation = self.lifecycle.0.lock().unwrap().generation;
+        let result = (|| {
+        let mut client = WsClient::connect_controlled(url, cfg.auth_token.as_deref(), |control| {
+            let state = self.lifecycle.0.lock().unwrap();
+            if state.stopped || state.generation != generation {
+                control.shutdown();
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "runner stopped"));
+            }
+            *self.connection.lock().unwrap() = Some(control);
+            Ok(())
+        })?;
+        let sender = Arc::new(client.try_clone_sender()?);
+
+        // 1. Send `runner.register` request and await lease response.
+        let hostname = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .unwrap_or_else(|_| "vbot-host".to_string());
+        let reg_req = RpcRequest::new(
+            "reg_init",
+            "runner.register",
+            RunnerRegisterParams {
+                runner_id: cfg.runner_id.clone(),
+                mode: cfg.mode,
+                hostname,
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                workspace_root: self.guard.root().display().to_string(),
+                capabilities: runner_capabilities(),
+                auth_token: cfg.auth_token.clone(),
+                protocol_version: Some(PROTOCOL_VERSION.to_string()),
+                runner_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                sandboxed: Some(cfg.sandboxed()),
+            },
+        )?;
+        sender.send_text(&serde_json::to_string(&reg_req)?)?;
+
+        let reg_lease = loop {
+            match client.read_frame()? {
+                WsFrame::Text(raw) => {
+                    if let Ok(RpcEnvelope::Response(resp)) = RpcEnvelope::parse_json(&raw) {
+                        if resp.id == RpcId::from("reg_init") {
+                            if let Some(err) = resp.error {
+                                if err.code == CODE_PROTOCOL_UNSUPPORTED {
+                                    return Err(ProtocolMismatch(format!(
+                                        "runner registration rejected (vbot-runner {} speaks agent-rpc {}): {}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        PROTOCOL_VERSION,
+                                        err.message
+                                    ))
+                                    .into());
+                                }
+                                anyhow::bail!("runner registration rejected: {}", err.message);
+                            }
+                            let res: RunnerRegisterResult =
+                                serde_json::from_value(resp.result.unwrap_or_default())?;
+                            break res;
+                        }
+                    }
+                }
+                WsFrame::Ping(p) => sender.send_pong(&p)?,
+                WsFrame::Close => anyhow::bail!("connection closed during registration"),
+                WsFrame::Pong(_) => {}
+            }
+        };
+
+        {
+            let state = self.lifecycle.0.lock().unwrap();
+            anyhow::ensure!(!state.stopped && state.generation == generation, "runner stopped during registration");
+            connected.store(true, Ordering::Relaxed);
+        }
+        // 2. Spawn heartbeat emitter thread.
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_hb = alive.clone();
+        let sender_hb = sender.clone();
+        let engine_hb = self.clone();
+        let runner_id = cfg.runner_id.clone();
+        let lease_id = reg_lease.lease_id.clone();
+        let hb_interval = Duration::from_millis(reg_lease.heartbeat_interval_ms.clamp(500, 60_000));
+
+        thread::spawn(move || {
+            while alive_hb.load(Ordering::Relaxed) {
+                thread::sleep(hb_interval);
+                if !alive_hb.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if let Ok(notif) = RpcNotification::new(
+                    "runner.heartbeat",
+                    RunnerHeartbeatParams {
+                        runner_id: runner_id.clone(),
+                        lease_id: lease_id.clone(),
+                        active_executions: engine_hb.active_count(),
+                        timestamp_ms: now_ms,
+                    },
+                ) {
+                    if let Ok(raw) = serde_json::to_string(&notif) {
+                        if sender_hb.send_text(&raw).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // 3. Main frame dispatch loop: each incoming Request runs on its own worker thread
+        // so `tool.cancel` or concurrent `fs.read`/`search.grep` never block behind `bash.exec`.
+        let loop_res: anyhow::Result<()> = (|| loop {
+            match client.read_frame()? {
+                WsFrame::Text(raw) => match RpcEnvelope::parse_json(&raw) {
+                    Ok(RpcEnvelope::Request(req)) => {
+                        let eng = self.clone();
+                        let tx = sender.clone();
+                        thread::spawn(move || {
+                            let tx_stream = tx.clone();
+                            let resp = eng.handle_request_in_generation(req, move |notif| {
+                                if let Ok(s) = serde_json::to_string(&notif) {
+                                    let _ = tx_stream.send_text(&s);
+                                }
+                            }, generation);
+                            if let Ok(s) = serde_json::to_string(&resp) {
+                                let _ = tx.send_text(&s);
+                            }
+                        });
+                    }
+                    Ok(RpcEnvelope::Notification(_)) | Ok(RpcEnvelope::Response(_)) => {}
+                    Err(rpc_err) => {
+                        let resp = RpcResponse::err(RpcId::from("invalid"), rpc_err);
+                        let _ = sender.send_text(&serde_json::to_string(&resp)?);
+                    }
+                },
+                WsFrame::Ping(p) => sender.send_pong(&p)?,
+                WsFrame::Pong(_) => {}
+                WsFrame::Close => return Ok(()),
+            }
+        })();
+
+        alive.store(false, Ordering::Relaxed);
+        let _ = sender.send_close();
+        loop_res
+        })();
+        connected.store(false, Ordering::Relaxed);
+        if let Some(connection) = self.connection.lock().unwrap().take() { connection.shutdown(); }
+        result
+    }
+}
+
+fn str_arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for k in keys {
+        if let Some(s) = args.get(*k).and_then(Value::as_str) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn u64_arg(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(Value::as_u64)
+}
+
+fn err_result(execution_id: String, msg: impl Into<String>) -> ToolExecuteResult {
+    ToolExecuteResult {
+        execution_id,
+        status: ToolStatus::Error,
+        output: msg.into(),
+        unified_diff: None,
+        exit_code: Some(1),
+        cached: false,
+    }
+}
+
+fn denied_result(execution_id: String, msg: impl Into<String>) -> ToolExecuteResult {
+    ToolExecuteResult {
+        execution_id,
+        status: ToolStatus::Denied,
+        output: msg.into(),
+        unified_diff: None,
+        exit_code: Some(126),
+        cached: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::TempDir;
+
+    #[test]
+    fn idempotency_prevents_duplicate_side_effects() {
+        let ws = TempDir::new().unwrap();
+        let engine = RunnerEngine::new(ws.path()).unwrap();
+
+        let params = ToolExecuteParams {
+            execution_id: "exec_1".into(),
+            idempotency_key: "sess_a:turn_1:write_1".into(),
+            session_id: "sess_a".into(),
+            turn_id: "turn_1".into(),
+            tool_name: "fs.write".into(),
+            arguments: json!({
+                "file_path": "counter.txt",
+                "content": "initial\n"
+            }),
+            timeout_ms: 5000,
+            sandbox_policy: SandboxPolicy::default(),
+        };
+
+        let r1 = engine.execute_tool(params.clone(), |_| {});
+        assert_eq!(r1.status, ToolStatus::Ok);
+        assert!(!r1.cached);
+
+        // Mutate file externally, then replay with SAME idempotency_key -> must return cached result
+        // without overwriting external mutation!
+        std::fs::write(ws.path().join("counter.txt"), "external-change\n").unwrap();
+        let mut retry = params;
+        retry.execution_id = "exec_1_retry".into();
+        let r2 = engine.execute_tool(retry, |_| {});
+        assert_eq!(r2.execution_id, "exec_1_retry");
+        assert!(r2.cached);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("counter.txt")).unwrap(),
+            "external-change\n"
+        );
+
+        // Also test bash streaming notifications
+        let stream_count = Arc::new(AtomicUsize::new(0));
+        let sc = stream_count.clone();
+        let bash_res = engine.execute_tool(
+            ToolExecuteParams {
+                execution_id: "exec_bash_1".into(),
+                idempotency_key: "sess_a:turn_1:bash_1".into(),
+                session_id: "sess_a".into(),
+                turn_id: "turn_1".into(),
+                tool_name: "bash.exec".into(),
+                arguments: json!({ "command": "printf 'a\\nb\\n'" }),
+                timeout_ms: 5000,
+                sandbox_policy: SandboxPolicy::default(),
+            },
+            move |_notif| {
+                sc.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(bash_res.status, ToolStatus::Ok);
+        assert!(stream_count.load(Ordering::Relaxed) >= 2);
+    }
+    #[test]
+    fn stopping_cancels_running_tools_and_rejects_old_generation_after_resume() {
+        let ws = TempDir::new().unwrap();
+        let engine = RunnerEngine::new(ws.path()).unwrap();
+        let generation = engine.lifecycle.0.lock().unwrap().generation;
+        let worker_engine = engine.clone();
+        let worker = thread::spawn(move || worker_engine.execute_tool(ToolExecuteParams {
+            execution_id:"running".into(), idempotency_key:String::new(), session_id:"test".into(), turn_id:"test".into(),
+            tool_name:"bash.exec".into(), arguments:json!({"command":"printf ready > started; sleep 20; printf late > unexpected"}),
+            timeout_ms:30000, sandbox_policy:SandboxPolicy::default(),
+        }, |_| {}));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ws.path().join("started").exists() && Instant::now() < deadline { thread::sleep(Duration::from_millis(10)); }
+        assert!(ws.path().join("started").exists());
+        engine.stop(Duration::from_secs(3)).unwrap();
+        assert_eq!(worker.join().unwrap().status, ToolStatus::Cancelled);
+        assert_eq!(engine.active_count(), 0);
+        engine.resume().unwrap();
+        let request = RpcRequest::new("old", "tool.execute", ToolExecuteParams {
+            execution_id:"old".into(), idempotency_key:String::new(), session_id:"test".into(), turn_id:"test".into(),
+            tool_name:"fs.write".into(), arguments:json!({"file_path":"unexpected", "content":"old tunnel"}),
+            timeout_ms:1000, sandbox_policy:SandboxPolicy::default(),
+        }).unwrap();
+        assert!(engine.handle_request_in_generation(request, |_| {}, generation).error.is_some());
+        assert!(!ws.path().join("unexpected").exists());
+    }
+
+    #[test]
+    fn retired_worktree_tools_are_rejected() {
+        let ws = TempDir::new().unwrap();
+        let engine = RunnerEngine::new(ws.path()).unwrap();
+        for retired in ["worktree.enter", "worktree.exit", "EnterWorktree", "ExitWorktree"] {
+            let res = engine.execute_tool(
+                ToolExecuteParams {
+                    execution_id: format!("wt_{retired}"),
+                    idempotency_key: String::new(),
+                    session_id: "sess_office_1".into(),
+                    turn_id: "t1".into(),
+                    tool_name: retired.into(),
+                    arguments: json!({}),
+                    timeout_ms: 5000,
+                    sandbox_policy: SandboxPolicy::default(),
+                },
+                |_| {},
+            );
+            assert_eq!(res.status, ToolStatus::Error, "{retired} must be rejected");
+            assert!(
+                res.output.contains("unsupported tool"),
+                "{retired}: unexpected output {}",
+                res.output
+            );
+        }
+    }
+
+    fn sample_ok_result(exec_id: &str, output: &str) -> ToolExecuteResult {
+        ToolExecuteResult {
+            execution_id: exec_id.into(),
+            status: ToolStatus::Ok,
+            output: output.into(),
+            unified_diff: None,
+            exit_code: Some(0),
+            cached: false,
+        }
+    }
+
+    #[test]
+    fn idempotency_evicts_oldest_completed_without_touching_inflight() {
+        let store = IdempotencyStore::with_limits(2, Duration::from_secs(60));
+
+        // Mark "inflight_k" as active before inserting completed items beyond capacity.
+        assert!(store.acquire_or_wait("inflight_k", "exec_inf_1").is_none());
+
+        assert!(store.acquire_or_wait("k1", "e1").is_none());
+        store.complete("k1", sample_ok_result("e1", "out1"));
+        assert!(store.acquire_or_wait("k2", "e2").is_none());
+        store.complete("k2", sample_ok_result("e2", "out2"));
+        assert_eq!(store.completed_len(), 2);
+
+        // Completing "k3" evicts "k1" (oldest completed), keeping "k2" and "inflight_k".
+        assert!(store.acquire_or_wait("k3", "e3").is_none());
+        store.complete("k3", sample_ok_result("e3", "out3"));
+        assert_eq!(store.completed_len(), 2);
+
+        let k2_hit = store.acquire_or_wait("k2", "e2_retry").expect("k2 should remain cached");
+        assert!(k2_hit.cached);
+        assert_eq!(k2_hit.execution_id, "e2_retry");
+        assert_eq!(k2_hit.output, "out2");
+
+        let k3_hit = store.acquire_or_wait("k3", "e3_retry").expect("k3 should remain cached");
+        assert!(k3_hit.cached);
+        assert_eq!(k3_hit.output, "out3");
+
+        // Waiter on "inflight_k" must still coalesce with the active execution!
+        let waiter_store = store.clone();
+        let waiter = thread::spawn(move || waiter_store.acquire_or_wait("inflight_k", "exec_inf_2"));
+        thread::sleep(Duration::from_millis(15));
+        store.complete("inflight_k", sample_ok_result("exec_inf_1", "inflight_done"));
+
+        let coalesced = waiter.join().unwrap().expect("waiter must receive coalesced result");
+        assert!(coalesced.cached);
+        assert_eq!(coalesced.execution_id, "exec_inf_2");
+        assert_eq!(coalesced.output, "inflight_done");
+        assert_eq!(store.completed_len(), 2);
+
+        // "k1" was evicted earlier, so re-acquiring returns None (miss).
+        assert!(store.acquire_or_wait("k1", "e1_reexec").is_none());
+        store.abort_inflight("k1");
+    }
+
+    #[test]
+    fn idempotency_expires_completed_entries_after_ttl() {
+        let store = IdempotencyStore::with_limits(16, Duration::from_millis(40));
+
+        assert!(store.acquire_or_wait("ttl_key", "e1").is_none());
+        store.complete("ttl_key", sample_ok_result("e1", "first"));
+
+        let immediate = store.acquire_or_wait("ttl_key", "e2").expect("fresh entry must hit");
+        assert!(immediate.cached);
+        assert_eq!(immediate.output, "first");
+
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(store.completed_len(), 0);
+        assert!(
+            store.acquire_or_wait("ttl_key", "e3").is_none(),
+            "expired entry must re-execute"
+        );
+        store.complete("ttl_key", sample_ok_result("e3", "second"));
+
+        let refreshed = store.acquire_or_wait("ttl_key", "e4").expect("refreshed entry must hit");
+        assert_eq!(refreshed.output, "second");
+    }
+
+}

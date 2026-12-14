@@ -1,0 +1,16 @@
+[package]
+name = "vbot-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+vbot-protocol = { path = "../vbot-protocol" }
+
+[dev-dependencies]
+tempfile.workspace = true

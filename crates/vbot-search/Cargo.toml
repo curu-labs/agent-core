@@ -1,0 +1,16 @@
+[package]
+name = "vbot-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+vbot-fs = { path = "../vbot-fs" }
+vbot-protocol = { path = "../vbot-protocol" }
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

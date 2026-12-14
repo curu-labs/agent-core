@@ -1,115 +1,71 @@
-# agent-core
+# vbot-runner (formerly `agent-core`, slimmed on `main` at `v0.4.0+`)
 
-The shared agent runtime engine, wire contract, and reusable tool/executor library powering Curu control planes and local runners. It contains three parts that evolve together in lockstep:
+> [!NOTE]
+> **Repository Scope & Rename Plan**
+>
+> - Starting at **`v0.4.0`**, this repository is the **pure-Rust VBot executor + C1 wire contract** (`crates/vbot-*` + `specs/agent-rpc/runner/`), with all Go Agent Loop packages and SWE `worktree.*` operations removed.
+> - Historical tag **`v0.3.2`** remains immutable and intact for `vcoder-cloud`'s interim transition to headless `vcoder cli`. Once `vcoder-cloud` drops its `v0.3.2` pin, this GitHub repository will be renamed from `curu-labs/agent-core` to `curu-labs/vbot-runner`.
+> - All downstream dependencies are strictly one-way into this repository (`vbot-controld`, `vbot-app`, and `vbot-deploy` consume it; it depends on none of them). See the workspace `ARCHITECTURE.md`.
+
+## Layout
 
 | Path | Language | Contents |
 | :--- | :--- | :--- |
-| `/` (Go module `github.com/curu-labs/agent-core`) | Go | Pure turn engine (`loop`, `scenario`, `policy`, `llm`, `session`, `runner`, `cluster`) + opt-in shared `profiles/coding` and `ecosystem` tool extensions (zero SQL/Redis code or drivers) |
-| `crates/` | Rust | `vcoder-runner` tool executor and its crates (`vcoder-protocol`, `vcoder-fs`, `vcoder-search`, `vcoder-pty`, `vcoder-sandbox`) |
-| `specs/agent-rpc/` | JSON / Markdown | Wire contract between the Go brain and the Rust executor: the tool catalogue (`tools/*.json`) and `golden_vectors.json`, verified by contract tests on both sides |
+| `crates/vbot-protocol` | Rust | Wire types, `RUNNER_TOOLS` table (10 office operations), protocol version negotiation, golden-vector & tool-catalog contract tests |
+| `crates/vbot-fs` | Rust | `WorkspaceGuard` path confinement, tracked read/write/edit with atomic writes and session history |
+| `crates/vbot-search` | Rust | Confined `glob`, `grep`, and `workspace.snapshot` |
+| `crates/vbot-sandbox` | Rust | Environment scrubbing, controlled `bash.exec`, and `BackgroundTaskPool` (`bash.task_output` / `bash.task_stop`) |
+| `crates/vbot-pty` | Rust | PTY manager for remote terminal sessions |
+| `crates/vbot-runner` | Rust | Outbound WebSocket JSON-RPC 2.0 daemon (`vbot-runner`), idempotency cache, concurrent execution & streaming |
+| `specs/agent-rpc/runner/` | JSON / Markdown | **Single authoritative source for Contract C1**: 10 office runner tool definitions (`tools/*.json`) and `golden_vectors.json` |
 
-Consumers:
+## Consumers
 
-- **vbot-controld** (office & knowledge-work AI colleagues, supplying domain `scenario.Profile`s and reusing shared extensions)
-- **vcoder-cloud** (repository-level software engineering, built on `profiles/coding`)
-- **vbot-app** (embeds `vcoder-runner` as the local desktop executor)
-- **vbot-deploy** (packages `vcoder-runner` into cloud workspace machine images)
-
-> **This repository is the single source of truth for the core runtime.** Downstream repositories consume it via `go.mod` and Cargo `git + tag` (or released `vcoder-runner` binaries) and must not fork or vendor copies of these packages or crates.
-
-## Architecture: Core Engine vs. Shared Extensions
-
-`agent-core` strictly separates **engine mechanisms** from **scenario policies, shared tool implementations, and infrastructure drivers**:
-
-1. **Zero-Domain, Zero-Driver Core Engine**:
-   - Importing `loop`, `scenario`, `llm`, `policy`, `prompt`, `protocol`, `runner`, `session`, `cluster`, `queue`, or `tenant` pulls in **zero** scenario prompts/branding, **zero** `ecosystem` or `profiles/coding` dependencies, and **zero** SQL (`pgx`, `modernc.org/sqlite`) or Redis drivers.
-   - `llm` carries zero hardcoded commercial model IDs or currency pricing; deployments inject `DefaultModel` and a hot-reloadable `*llm.ModelCatalog`.
-   - `runner.Hub` authenticates via the `tenant.TokenVerifier` interface and `loop.Engine` enforces optional rate caps via `tenant.QuotaLimiter` (`NoopLimiter` by default).
-   - Every non-runner capability — including Web Search (`ecosystem.WebSearchManager.Tool`) and MCP servers (`ecosystem.McpManager.Tools`) — enters the engine as a standard `scenario.Tool` (`scenario.ToolHandler`), undergoing uniform `policy.Gate` checks and patched-argument re-validation.
-2. **Pluggable Persistence & Cluster Transport Owned by Consumers**:
-   - `agent-core` contains **zero** SQLite, PostgreSQL, or Redis packages and **zero** database/cache drivers in `go.mod` (only `uuid` and `gorilla/websocket`).
-   - Business services own their own database connections, schemas, and cluster transports, implementing `session.Store`, `cluster.EventBus`, and `cluster.RunnerDirectory` (or using `session.MemoryStore` / `cluster.MemoryEventBus` for embedded and test runtimes).
-   - Optional reusable tool extensions (`profiles/coding`, `ecosystem`) sit cleanly **on top of** the core `scenario` interfaces without polluting the engine dependency graph.
-
-### Core Engine Packages
-
-| Package | Responsibility |
-| :--- | :--- |
-| `loop` | Turn engine (`engine.go`, `turn.go`, `dispatch.go`, `checkpoint.go`, `compact.go`, `subagent.go`, `model.go`): streaming, tool dispatch, approval gates, checkpoint suspend/resume, adaptive auto-compaction, stuck detection, subagents |
-| `scenario` | Scenario contract (`Profile`, `ProfileResolver`, `Tool`, `ToolHandler`, `Rules`, `Lifecycle`, `ModelResolver`, `SubagentRouter`, `TierRouter`, `HookSource`, `AuditRecorder`) |
-| `llm` | Vendor- & billing-neutral provider abstraction (Anthropic / OpenAI-compatible streaming), concurrency-safe `ModelCatalog`, `ToolSpec` |
-| `policy` | Command classification and effect-based approval gates (`Gate`, `EffectGate`, `DeviceGate`) |
-| `prompt` | Scenario-neutral context compaction wrapper and `<analysis>`/`<summary>` formatter |
-| `protocol` | Go side of `specs/agent-rpc`: wire types (including `hook.exec`), tool catalogue (`protocol.Tools()`), bounded precompiled regex cache, version negotiation |
-| `queue` | Per-session command and urgent-steering priority queue |
-| `runner` | WebSocket hub for `vcoder-runner` connections, route leases, workspace identity |
-| `session` | Driver-free event log, active-chain projection, turn leases, checkpoints, and pure-Go `MemoryStore` |
-| `cluster` | Driver-free multi-pod coordination interfaces and in-memory implementations (`RunnerDirectory`, `EventBus`, `SequenceAdvancer`) |
-| `tenant` | `Principal` identity context, `TokenVerifier` (`TokenVerifierFunc`) and `QuotaLimiter` (`NoopLimiter`) interfaces, plus reusable HS256 `Authenticator` and token-bucket `Limiter` |
-
-### Shared Reusable Extensions (Opt-In)
-
-| Package | Responsibility |
-| :--- | :--- |
-| `profiles/coding` | Shared software-engineering (`coding`) profile: coding prompts (brand-configurable via `Options.Identity`), `ToolSpecs`, `Explore`/`Plan`/`general-purpose` subagents, task reminders, and optional `WebSearch` / `MCP` wiring |
-| `ecosystem` | Shared pluggable tools and hooks: `McpManager` (`Tools()`, enterprise server policy), `WebSearchManager` (`Tool()`), `HookRegistry` (`scenario.HookSource`), `AuditSink` (`scenario.AuditRecorder`) |
+- **`vbot-controld`** (PolyForm Noncommercial): consumes `specs/agent-rpc/runner/` (C1 contract guard) and builds/runs `vbot-runner` for real E2E tests.
+- **`vbot-app`** (MIT): links `vbot-{fs,protocol,runner,sandbox,search}` via Cargo `git + tag` for the embedded "My Computer" connector inside `vbot-desktop`.
+- **`vbot-deploy`** (MIT): builds/installs `vbot-runner` into the VBot persistent office cloud machine image (`machine.Dockerfile`).
 
 ## Using It
 
-Go:
-
-```sh
-go get github.com/curu-labs/agent-core@v0.3.2
-```
-
-Rust (both the Go and Rust sides take the same tag):
+Rust (`Cargo.toml`):
 
 ```toml
-[dependencies]
-vcoder-protocol = { git = "https://github.com/curu-labs/agent-core", tag = "v0.3.2" }
-vcoder-runner   = { git = "https://github.com/curu-labs/agent-core", tag = "v0.3.2" }
+[workspace.dependencies]
+vbot-fs       = { git = "https://github.com/curu-labs/agent-core", tag = "v0.4.0" }
+vbot-protocol = { git = "https://github.com/curu-labs/agent-core", tag = "v0.4.0" }
+vbot-runner   = { git = "https://github.com/curu-labs/agent-core", tag = "v0.4.0" }
+vbot-sandbox  = { git = "https://github.com/curu-labs/agent-core", tag = "v0.4.0" }
+vbot-search   = { git = "https://github.com/curu-labs/agent-core", tag = "v0.4.0" }
 ```
 
-Prebuilt `vcoder-runner` binaries (`linux-amd64`, `linux-arm64`, `darwin-arm64`, each with a `.sha256` file) are attached to every GitHub Release. Linux binaries are statically linked against musl so they run on any distribution regardless of glibc version.
+Prebuilt `vbot-runner` binaries (`linux-amd64`, `linux-arm64`, `darwin-arm64`, each with a `.sha256` file) are attached to every `v0.4.0+` GitHub Release. Linux binaries are statically linked against musl.
 
 Running the executor:
 
 ```sh
-vcoder-runner --connect ws://127.0.0.1:8787/ws/runner \
+vbot-runner --connect ws://127.0.0.1:8787/ws/runner \
   --runner-id <id> --workspace <dir> --mode desktop|vm [--token <t>] [--once]
 ```
 
 ## Development
 
 ```sh
-# Rust
 cargo test --locked --workspace --manifest-path crates/Cargo.toml
-cargo build --locked --manifest-path crates/Cargo.toml -p vcoder-runner
-
-# Go (e2e/ spawns the real runner built above)
-VCODER_RUNNER_BIN=$PWD/crates/target/debug/vcoder-runner go test -race ./...
+cargo build --locked --manifest-path crates/Cargo.toml -p vbot-runner
 ```
 
-Without `VCODER_RUNNER_BIN` the `e2e/` tests are skipped. CI always sets it so the Go brain and the Rust executor are verified together at the same commit.
+### Changing Contract C1
 
-Set `VCODER_LEGACY_RUNNER_BIN` to the previous release's runner binary to also run the old-runner compatibility test.
+Read the compatibility rules in [`specs/agent-rpc/runner/README.md`](specs/agent-rpc/runner/README.md) first: new parameters are optional, a new runner operation requires a new capability, and an incompatible change bumps the protocol major.
 
-### Changing the Wire Contract
-
-Read the compatibility rules in [`specs/agent-rpc/README.md`](specs/agent-rpc/README.md) first: new parameters are optional, a new runner tool needs a new capability, and an incompatible change bumps the protocol major.
-
-1. Edit `specs/agent-rpc/` (a new tool is a new `tools/<name>.json` with at least one example) and `golden_vectors.json`.
-2. Update `protocol/` (Go) and `crates/vcoder-protocol` (Rust, `RUNNER_TOOLS`) in the **same PR**. Both test suites load the same files, and runner examples are executed against the real runner on both sides.
-3. Bump `protocol.ProtocolVersion` and `vcoder_protocol::PROTOCOL_VERSION` together when the protocol changes.
+1. Update `specs/agent-rpc/runner/tools/*.json` and `specs/agent-rpc/runner/golden_vectors.json`.
+2. Update `crates/vbot-protocol` (`RUNNER_TOOLS` / `PROTOCOL_VERSION`) and `crates/vbot-runner` in the **same PR**.
+3. Release a matching `vX.Y.Z` tag and bump downstream pins in `vbot-controld`, `vbot-app`, and `vbot-deploy`.
 
 ## Releasing
 
-1. Bump `[workspace.package].version` in `crates/Cargo.toml` and `protocol.CoreVersion` (verified equal by `protocol/catalog_test.go`).
+1. Bump `[workspace.package].version` in `crates/Cargo.toml`.
 2. Tag `vX.Y.Z` on `main` and push the tag.
-
-The `Release` workflow verifies that the tag matches the crate version, runs the full Rust + Go E2E suite, builds the runner binaries, and publishes the GitHub Release.
-
-Downstream repos upgrade by bumping `go.mod` and the Cargo `tag` together.
 
 ## License
 

@@ -955,8 +955,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
-name = "vcoder-fs"
-version = "0.3.2"
+name = "vbot-fs"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -966,8 +966,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "vcoder-protocol"
-version = "0.3.2"
+name = "vbot-protocol"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -975,21 +975,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "vcoder-pty"
-version = "0.3.2"
+name = "vbot-pty"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "portable-pty",
  "tempfile",
  "thiserror 2.0.21",
- "vcoder-protocol",
- "vcoder-sandbox",
+ "vbot-protocol",
+ "vbot-sandbox",
  "vte",
 ]
 
 [[package]]
-name = "vcoder-runner"
-version = "0.3.2"
+name = "vbot-runner"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1002,16 +1002,16 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "url",
- "vcoder-fs",
- "vcoder-protocol",
- "vcoder-pty",
- "vcoder-sandbox",
- "vcoder-search",
+ "vbot-fs",
+ "vbot-protocol",
+ "vbot-pty",
+ "vbot-sandbox",
+ "vbot-search",
 ]
 
 [[package]]
-name = "vcoder-sandbox"
-version = "0.3.2"
+name = "vbot-sandbox"
+version = "0.4.0"
 dependencies = [
  "libc",
  "regex",
@@ -1019,19 +1019,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "vcoder-protocol",
+ "vbot-protocol",
 ]
 
 [[package]]
-name = "vcoder-search"
-version = "0.3.2"
+name = "vbot-search"
+version = "0.4.0"
 dependencies = [
  "regex",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
- "vcoder-fs",
- "vcoder-protocol",
+ "vbot-fs",
+ "vbot-protocol",
  "walkdir",
 ]
 

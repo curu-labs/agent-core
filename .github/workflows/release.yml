@@ -1,9 +1,9 @@
 name: Release
 
-# One tag releases both halves of the core:
-#   - Go module  github.com/curu-labs/agent-core@vX.Y.Z  (resolved by the Go proxy from the tag)
-#   - Rust crates via   { git = "https://github.com/curu-labs/agent-core", tag = "vX.Y.Z" }
-# plus prebuilt vcoder-runner binaries attached to the GitHub Release.
+# One tag releases the VBot Rust executor crates and C1 runner protocol spec:
+#   - Rust crates via { git = "https://github.com/curu-labs/agent-core", tag = "vX.Y.Z" }
+#   - C1 runner contract at specs/agent-rpc/runner/
+#   - Prebuilt static vbot-runner binaries attached to the GitHub Release.
 
 on:
   push:
@@ -25,21 +25,16 @@ jobs:
           echo "tag=$tag_version crates=$crate_version"
           test "$tag_version" = "$crate_version"
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
       - run: cargo test --locked --workspace --manifest-path crates/Cargo.toml
-      - run: cargo build --locked --manifest-path crates/Cargo.toml -p vcoder-runner
-      - run: VCODER_RUNNER_BIN="$PWD/crates/target/debug/vcoder-runner" go test -count=1 -race ./...
+      - run: cargo build --locked --manifest-path crates/Cargo.toml -p vbot-runner
 
   runner:
-    name: vcoder-runner ${{ matrix.name }}
+    name: vbot-runner ${{ matrix.name }}
     needs: verify
     strategy:
       matrix:
-        # Linux binaries are statically linked against musl so they run on any distro a
-        # Coder workspace or office VM image happens to use, independent of its glibc.
+        # Linux binaries are statically linked against musl so they run on any distro an
+        # office VM image happens to use, independent of its glibc.
         include:
           - { name: linux-amd64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
           - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
@@ -52,11 +47,11 @@ jobs:
           targets: ${{ matrix.target }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --locked --manifest-path crates/Cargo.toml -p vcoder-runner --target ${{ matrix.target }}
+      - run: cargo build --release --locked --manifest-path crates/Cargo.toml -p vbot-runner --target ${{ matrix.target }}
       - name: Package
         run: |
-          out="vcoder-runner-${GITHUB_REF_NAME}-${{ matrix.name }}"
-          cp "crates/target/${{ matrix.target }}/release/vcoder-runner" "$out"
+          out="vbot-runner-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          cp "crates/target/${{ matrix.target }}/release/vbot-runner" "$out"
           if [ "${{ runner.os }}" = "Linux" ]; then
             file "$out" | grep -Eq 'statically linked|static-pie linked' || { file "$out"; echo "expected a static binary"; exit 1; }
           fi
@@ -65,7 +60,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: runner-${{ matrix.name }}
-          path: vcoder-runner-*
+          path: vbot-runner-*
 
   publish:
     name: GitHub Release
