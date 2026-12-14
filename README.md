@@ -1,10 +1,10 @@
-# vbot-runner (formerly `agent-core`, slimmed on `main` at `v0.4.0+`)
+# `curu-labs/agent-core` (`vbot-*` Rust Executor & Contract C1, `v0.4.0+`)
 
 > [!NOTE]
-> **Repository Scope & Rename Plan**
+> **Repository Scope**
 >
-> - Starting at **`v0.4.0`**, this repository is the **pure-Rust VBot executor + C1 wire contract** (`crates/vbot-*` + `specs/agent-rpc/runner/`), with all Go Agent Loop packages and SWE `worktree.*` operations removed.
-> - Historical tag **`v0.3.2`** remains immutable and intact for `vcoder-cloud`'s interim transition to headless `vcoder cli`. Once `vcoder-cloud` drops its `v0.3.2` pin, this GitHub repository will be renamed from `curu-labs/agent-core` to `curu-labs/vbot-runner`.
+> - Starting at **`v0.4.0`**, `curu-labs/agent-core` is the **pure-Rust VBot executor + C1 wire contract** (`crates/vbot-*` + `specs/agent-rpc/runner/`), with all Go Agent Loop packages and SWE `worktree.*` operations removed.
+> - Historical tag **`v0.3.2`** remains immutable and intact for `vcoder-cloud`'s interim transition to headless `vcoder cli`. The repository keeps the name `curu-labs/agent-core` permanently.
 > - All downstream dependencies are strictly one-way into this repository (`vbot-controld`, `vbot-app`, and `vbot-deploy` consume it; it depends on none of them). See the workspace `ARCHITECTURE.md`.
 
 ## Layout
