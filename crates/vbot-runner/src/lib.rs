@@ -362,7 +362,6 @@ pub struct RunnerEngine {
     guard: WorkspaceGuard,
     lifecycle: Arc<(Mutex<RunnerLifecycle>, Condvar)>,
     connection: Arc<Mutex<Option<WsConnectionControl>>>,
-    session_worktrees: Arc<Mutex<HashMap<String, WorkspaceGuard>>>,
     file_states: SessionFileStateTracker,
     file_history: SessionFileHistory,
     bg_tasks: BackgroundTaskPool,
@@ -378,7 +377,6 @@ impl RunnerEngine {
             guard,
             lifecycle: Arc::new((Mutex::new(RunnerLifecycle::default()), Condvar::new())),
             connection: Arc::new(Mutex::new(None)),
-            session_worktrees: Arc::new(Mutex::new(HashMap::new())),
             file_states: SessionFileStateTracker::new(),
             file_history: SessionFileHistory::new(),
             bg_tasks: BackgroundTaskPool::new(),
@@ -445,39 +443,6 @@ impl RunnerEngine {
         if let Some(connection) = self.connection.lock().unwrap().take() { connection.shutdown(); }
         self.pty_mgr.close_all();
         Ok(true)
-    }
-
-    fn effective_guard(&self, session_id: &str) -> WorkspaceGuard {
-        if !session_id.is_empty() {
-            if let Some(wt) = self.session_worktrees.lock().unwrap().get(session_id) {
-                return wt.clone();
-            }
-        }
-        self.guard.clone()
-    }
-
-    pub fn bind_session_worktree(
-        &self,
-        session_id: &str,
-        worktree_path: &std::path::Path,
-    ) -> Result<(), vbot_fs::FsToolError> {
-        if session_id.is_empty() {
-            return Ok(());
-        }
-        let path_str = worktree_path.to_string_lossy();
-        let confined = self.guard.resolve_confined(&path_str, false)?;
-        let wt_guard = WorkspaceGuard::new(confined)?;
-        self.session_worktrees
-            .lock()
-            .unwrap()
-            .insert(session_id.to_string(), wt_guard);
-        Ok(())
-    }
-
-    pub fn unbind_session_worktree(&self, session_id: &str) {
-        if !session_id.is_empty() {
-            self.session_worktrees.lock().unwrap().remove(session_id);
-        }
     }
 
     pub fn active_count(&self) -> usize {
@@ -616,9 +581,8 @@ impl RunnerEngine {
                 let Ok(p) = serde_json::from_value::<WorkspaceRewindParams>(req.params.unwrap_or_default()) else {
                     return RpcResponse::err(id, RpcError::invalid_params("invalid WorkspaceRewindParams"));
                 };
-                let g = self.effective_guard(&p.session_id);
                 match self.file_history.rewind_turns(
-                    &g,
+                    &self.guard,
                     Some(&self.file_states),
                     &p.session_id,
                     &p.from_turn_id,
@@ -698,7 +662,7 @@ impl RunnerEngine {
         let args = &params.arguments;
         let exec_id = params.execution_id.clone();
         if cancel_flag.load(Ordering::Relaxed) { return err_result(exec_id, "runner is stopped"); }
-        let active_guard = self.effective_guard(&params.session_id);
+        let active_guard = &self.guard;
 
         let tool_name = resolve_runner_tool(&params.tool_name)
             .map(|t| t.name)
